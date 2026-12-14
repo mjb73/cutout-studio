@@ -4,6 +4,8 @@ Everything this machine can do to a picture, in one panel beside the editor: **g
 from a phrase, and **cut out** what is in one. Two tabs, one look — the graphite desktop palette of
 PhotoCraft itself — and every result lands in PhotoCraft, not in a folder.
 
+**Repo:** [github.com/mjb73/cutout-studio](https://github.com/mjb73/cutout-studio) (public)
+
 * **Cutout tab** — type `hair`, `face`, `the dress`, `mountain` and get the subject back as a live
   selection, an alpha cut-out (BiRefNet hair matte), a layer mask or a new layer, in the document
   PhotoCraft already has open. SAM3 over ComfyUI.
@@ -548,3 +550,12 @@ embedded Generate pane is the same application, at the same density.
     static/         index.html, styles.css (PhotoCraft graphite — one theme, no picker), app.js
     data/           sources/ masks/ cutouts/ (served at /files)
     start.sh        venv + uvicorn
+
+## Backup
+
+**Last backup:** 2026-12-14 07:14 (hourly) · 2026-12-13 20:25 (48 h) · 2026-12-07 16:44 (weekly) · 2026-11-12 16:32 (GitHub)
+
+- Mirrored off-machine hourly to `mjb_server@oldmacmini:/home/mjb_server/backups/python-project-backups/cutout-studio/` — venvs, `.git`, `__pycache__` and logs excluded; full copies land in `python-project-backup-48H/` and `python-project-backup-weekly/` beside it
+- Second copy pulled hourly by oldmacmini's own Backup Sync to `/mnt/storage/python project backups/cutout-studio/`, with its own 48 h and weekly full copies
+- Source tree `~/personal-files/python-projects/cutout-studio`
+- Code is in the GitHub repo `mjb73/cutout-studio`, last pushed 2026-11-12 16:32 by the weekly git-push job
