@@ -553,7 +553,7 @@ embedded Generate pane is the same application, at the same density.
 
 ## Backup
 
-**Last backup:** 2026-12-29 10:20 (hourly) · 2026-12-28 10:01 (48 h) · 2026-12-29 08:51 (weekly) · 2026-12-29 08:26 (GitHub)
+**Last backup:** 2026-12-29 11:34 (hourly) · 2026-12-28 10:01 (48 h) · 2026-12-29 08:51 (weekly) · 2026-12-29 10:40 (GitHub)
 
 - Mirrored off-machine hourly to `mjb_server@oldmacmini:/home/mjb_server/backups/python-project-backups/cutout-studio/` — venvs, `.git`, `__pycache__` and logs excluded; full copies land in `python-project-backup-48H/` and `python-project-backup-weekly/` beside it
 - Second copy pulled hourly by oldmacmini's own Backup Sync to `/mnt/storage/python project backups/cutout-studio/`, with its own 48 h and weekly full copies
