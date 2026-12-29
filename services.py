@@ -1842,7 +1842,7 @@ def send_to_photocraft(sid: str, mask_id: str, rings: Optional[list[dict]] = Non
             apply = "selection"
         else:
             info["matte"] = {k: matte[k] for k in ("soft_px", "opaque_px", "matte_seconds",
-                                                   "path")}
+                                                   "matte_model", "path")}
 
     def _go():
         if mode == "selection" and matte is not None:
