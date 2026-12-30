@@ -231,6 +231,22 @@ def cutout_adjustment(action: str = "add", kind: str = "vibrance",
         raise RuntimeError(str(e)) from e
 
 
+@mcp.tool()
+def cutout_upscale(scale: str = "x2", engine: str = "kandinsky") -> str:
+    """Flatten PhotoCraft's active image, upscale it (Kandinsky or SeedVR2, 2x/4x) and open the result.
+
+    scale: "2x" or "4x". engine: "kandinsky" (ImageSR 2.0) or "seedvr2" (1-step diffusion restore).
+    The composite PhotoCraft is drawing (all visible layers, masks and adjustments consolidated)
+    is sent to the Clarity Upscaler app; the finished picture is opened in PhotoCraft as a new
+    document beside the original, which is left untouched. Returns the new document name, output
+    path and size.
+    """
+    try:
+        return _json(svc.upscale_active(scale, engine))
+    except (RuntimeError, ValueError, OSError) as e:
+        raise RuntimeError(str(e)) from e
+
+
 # ---------------------------------------------------------------- HTTP app
 
 @asynccontextmanager
@@ -428,17 +444,41 @@ def api_pc_refs() -> JSONResponse:
 
 
 class AdjustmentIn(BaseModel):
-    """Post-processing: which adjustment, and whether to add it or switch it (no other parameters)."""
+    """Post-processing: which item, and whether to add or switch it (no other parameters)."""
     action: str = "add"            # add | enable | disable | toggle | pref | state
-    kind: str = ""                 # vibrance | curves
+    kind: str = ""                 # vibrance | curves | macro
     enabled: Optional[bool] = None  # the new choice, for toggle/pref
 
 
 @app.post("/api/photocraft/adjustment")
 def api_pc_adjustment(body: AdjustmentIn) -> JSONResponse:
-    """Add or switch a post-processing adjustment layer (Vibrance, Curves) in the open document."""
+    """Add or switch a post-processing item (Vibrance, Curves, Macro) in the open document."""
     try:
         return JSONResponse(svc.photocraft_adjustment(body.action, body.kind, body.enabled))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"{type(e).__name__}: {e}")
+
+
+class UpscaleIn(BaseModel):
+    scale: str = "x2"              # x2 | x4
+    engine: str = "kandinsky"     # kandinsky | seedvr2
+
+
+@app.get("/api/upscale/status")
+def api_upscale_status() -> JSONResponse:
+    """Is the Clarity Upscaler app (Kandinsky / SeedVR2 workflows) listening?"""
+    return JSONResponse(svc.upscaler_status())
+
+
+@app.post("/api/upscale")
+def api_upscale(body: UpscaleIn) -> JSONResponse:
+    """Flatten the active PhotoCraft image, upscale it with Kandinsky or SeedVR2 and open the new document."""
+    try:
+        return JSONResponse(svc.upscale_active(body.scale, body.engine))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     except Exception as e:  # noqa: BLE001
@@ -473,7 +513,7 @@ async def api_health() -> JSONResponse:
 # inherit this machine's launcher-dashboard layout: by default the sibling `qwen21-studio` checkout
 # is started, and an empty `start` means "start it yourself, the panel only looks for it".
 _AI_CFG = svc.CFG.get("ai_engine", {}) if isinstance(svc.CFG, dict) else {}
-AI_PORT = int(os.environ.get("PHOTOCRAFT_AI_ENGINE_PORT", str(_AI_CFG.get("port", 7866))))
+AI_PORT = int(os.environ.get("PHOTOCRAFT_AI_ENGINE_PORT", str(_AI_CFG.get("port", 7957))))
 
 
 def _ai_launcher() -> str:

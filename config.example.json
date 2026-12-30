@@ -34,8 +34,13 @@
   ],
   "_note": "backends: the ComfyUI instances this panel may cut out with. 'host' must answer /system_stats; 'dir' is that ComfyUI's folder (used to find models and to start it); 'wrapper' is an optional launch script. The first backend that has the SAM3 checkpoint in its models folder is used. 'ai_engine' is the generator port/host for the Generate tab.",
   "ai_engine": {
-    "host": "http://127.0.0.1:7866",
-    "port": 7866,
+    "host": "http://127.0.0.1:7957",
+    "port": 7957,
     "start": ""
-  }
+  },
+  "upscaler": {
+    "url": "http://127.0.0.1:7864",
+    "start": "~/launcher-dashboard/wrappers/clarity-upscaler.sh"
+  },
+  "_upscaler_note": "upscaler: the Clarity Upscaler app that runs the Kandinsky ImageSR workflow for the Upscale tab. 'url' is its HTTP address; 'start' is an optional launcher used when it is not running."
 }

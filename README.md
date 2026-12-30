@@ -9,12 +9,12 @@ PhotoCraft itself — and every result lands in PhotoCraft, not in a folder.
 * **Cutout tab** — type `hair`, `face`, `the dress`, `mountain` and get the subject back as a live
   selection, an alpha cut-out (BiRefNet hair matte), a layer mask or a new layer, in the document
   PhotoCraft already has open. SAM3 over ComfyUI.
-* **Generate tab** — the Qwen-Image 2.1 engine, embedded. It keeps its own server (port 7866,
+* **Generate tab** — the Qwen-Image 2.1 engine, embedded. It keeps its own server (port 7957,
   started on demand) and its own ComfyUI (port 8189); finished renders are posted straight to this
   panel and opened in PhotoCraft as a new document (or as a new layer, your choice).
 
     UI      http://127.0.0.1:7887
-    Engine  http://127.0.0.1:7866        (the Qwen-Image studio repo; the Generate tab starts it)
+    Engine  http://127.0.0.1:7957        (the Qwen-Image studio repo; the Generate tab starts it)
     MCP     http://127.0.0.1:7887/mcp    (streamable HTTP, same process)
     Start   ./start.sh
 
@@ -33,7 +33,7 @@ Then open <http://127.0.0.1:7887>. `config.json` is created on first start from
 | `port` | the panel's port (or set `CUTOUT_PORT`) |
 | `backends` | ComfyUI instances to cut out with — `host` (must answer `/system_stats`), `dir` (its folder, for models), optional `wrapper` launch script |
 | `ckpt`, `node` | the SAM3 checkpoint and node name the cutout graph uses |
-| `ai_engine` | where the Generate tab's engine lives (`http://127.0.0.1:7866` by default) |
+| `ai_engine` | where the Generate tab's engine lives (`http://127.0.0.1:7957` by default) |
 | `export_dir` | where exports are written |
 
 Cutting out needs **ComfyUI with the SAM3 nodes and the SAM3.1 checkpoint**; the Generate tab needs
@@ -45,7 +45,7 @@ PhotoCraft" paths just say there is no editor to send to.
 ## The Generate tab — how a render reaches PhotoCraft
 
 The engine is a separate process, exactly like the ComfyUI behind it: `qwen21-studio`'s FastAPI app on
-7866 talking to its own ComfyUI on 8189. It is not reimplemented here; this panel embeds it and
+7957 talking to its own ComfyUI on 8189. It is not reimplemented here; this panel embeds it and
 starts it when its tab is first opened.
 
     render finishes in the engine
@@ -220,6 +220,42 @@ copy — two Vibrance layers at +30 would double the effect. `deliver_ai_image` 
 `adjustments`. The engine asks over `postMessage` (`photocraft-ai-postprocess`: `add`, `toggle`,
 `state`), and the panel pushes `photocraft-ai-delivered` back so the section's header keeps up.
 
+**Macro** is the third item in that row (`☐ Macro`): the optional layered finish, rebuilt from the
+user's hand-made reference document (`testmontage.psd` beside the render it was made from). One
+press adds, bottom to top, on the delivered/render image: a solid `#164F8C` fill layer in Color
+blend, `Hue/Saturation` (hue +169, sat −20, lightness −42 — the blue greys become terracotta),
+`Levels` with gamma 9.99 through a soft radial-gradient layer mask (centre 47.9 % width / 32.6 %
+height, radius 75 % width, `#a0a0a0`→`#000000` — the glow on the backdrop), `Brightness/Contrast`
++21, a duplicate of the render masked to the subject — the reference document's own recipe:
+Select ▸ Color Range sampled at two backdrop points (the flattest outer-margin patch near the top
+and near the bottom), selection inverted, revealed as the layer mask; if Color Range fails the
++code falls back to Select Subject + Refine Edge with hair-brush strokes — so the person keeps his
++own colours and the mask covers the whole figure (sleeves, dress, hair wisps), `Vibrance` +30 and
++the house `Curves`. Every step is a real PhotoCraft layer, so the
+exported PSD stays editable. The PSD is written beside the render (same stem, `_v1` numbering,
+staged in `_quick-export/` first) — and exported from a temporary duplicate of the document that
+is closed afterwards, because `doc_export` behaves like Save As and used to leave the delivered
+document renamed after the staging file. Ticked, every document-mode delivery gets the Macro
+automatically (`macro: {psd, layers, already}` in the delivery response, `"Macro"` in
+`adjustments`); unticked it only stops applying it to new pictures (existing layers stay).
+Verified against the reference: the same eight layers in the same order, composite mean absolute
+difference 2.33/255.
+
+**Upscale** is its own tab beside Generate and Cutout. One press flattens what PhotoCraft has open —
+the composite `doc_export` of a duplicate, so every visible layer, mask, adjustment and blend mode
+is consolidated and the original document keeps its name and path — and hands the PNG to the
+Clarity Upscaler app (`comfyui-clarity-upscaler`, `:7864`, started lazily with its launcher if it is
+not running). That app runs the **Kandinsky ImageSR 2.0** workflow (prompt-free one-step, creativity
+4, color match 1.0, overlap 0.05, PNG output) or **SeedVR2** (1-step diffusion restore, numeric
+scale 2.0/4.0, PNG output) — pick the model with the **Kandinsky / SeedVR2** selector and the scale
+with **2× / 4×**; when the render lands
+the server moves it to `~/Pictures/photocraft-upscale/<source-stem>-<engine>-<scale>_vN.png` (inside
+PhotoCraft's automation root) and opens it in PhotoCraft with `doc_open` as a new document beside
+the original. `GET /api/upscale/status` reports whether the upscaler is listening; `POST
+/api/upscale {scale: "x2"|"x4", engine: "kandinsky"|"seedvr2"}` runs the whole flow (`409` with the
+reason on failure). Measured with Kandinsky: a flattened 8-layer 960×1472 PSD → 1920×2944 in 23 s
+(2×) and 3840×5888 in 56 s (4×), result open in PhotoCraft and the source document untouched.
+
 ## What it does
 
 - **Select by phrase.** SAM3 is open-vocabulary: the phrase is the prompt, no training and no
@@ -273,7 +309,8 @@ Exposed at `/mcp` by the running app (FastMCP, streamable HTTP). Registered in H
 | `cutout_from_photocraft(phrase, apply, feather, threshold, refine, hair_refine, refine_radius, invert)` | the whole loop in one call: pull the document open in PhotoCraft, segment, apply there (`selection` / `mask` / `layer`), optionally through PhotoCraft's Refine Edge (`hair_refine="smart"`) |
 | `cutout_to_photocraft(image_path, phrase, feather, background, mode, apply)` | push a file in instead: `cutout` / `open` / `selection` (default), `apply` as above |
 | `cutout_quick_export()` | no arguments: the document PhotoCraft has open is written back beside the picture it came from, next version number (`_v1`, `_v2`, …) — a render the engine made goes back into ComfyUI's output folder |
-| `cutout_adjustment(action, kind, enabled)` | `kind` = `vibrance` / `curves`; `action` = `add` (a layer above the active layer, with the document's default values) / `toggle` (remember the choice for new pictures *and* apply it now) / `pref` (remember it only) / `enable` / `disable` / `state` |
+| `cutout_upscale(scale, engine)` | `scale` = `2x` / `4x`; `engine` = `kandinsky` (default) / `seedvr2`: flatten the active PhotoCraft document, upscale it with that Clarity Upscaler workflow and open the result in PhotoCraft as a new document |
+| `cutout_adjustment(action, kind, enabled)` | `kind` = `vibrance` / `curves` / `macro`; `action` = `add` (a layer above the active layer, with the document's default values; for `macro`: build the Macro stack and write the PSD) / `toggle` (remember the choice for new pictures *and* apply it now) / `pref` (remember it only) / `enable` / `disable` / `state` |
 
 `background` accepts `transparent` (default), a colour (`#ffffff`), or `gradient:#101820,#f0f4ff`.
 
@@ -289,7 +326,9 @@ Exposed at `/mcp` by the running app (FastMCP, streamable HTTP). Registered in H
 | `POST /api/export` | `{id, mask_id, phrase, feather, bg, mode, apply, refine, refine_radius}` → exported paths (+ PhotoCraft) |
 | `POST /api/photocraft/pull` | — → `{source, doc, how, pin}`: the document open in PhotoCraft, staged as the source |
 | `POST /api/quick-export` | — → `{ok, path, folder, version, doc, from, origin}`: what PhotoCraft has open, written beside its own picture with the next version number |
-| `POST /api/photocraft/adjustment` | `{action, kind, enabled}` → `{doc, kind, layer, above, params, count, message, prefs}`: add or switch a Vibrance / Curves layer in the document PhotoCraft has open, and remember the choice for new pictures |
+| `GET  /api/upscale/status` | — → `{up, url, port}`: whether the Clarity Upscaler app (Kandinsky) is listening |
+| `POST /api/upscale` | `{scale: "x2"|"x4", engine: "kandinsky"|"seedvr2"}` → `{ok, engine, scale, source, path, doc, size, seconds, message}`: flatten the active PhotoCraft image, upscale with the chosen workflow and open the new document |
+| `POST /api/photocraft/adjustment` | `{action, kind, enabled}` → `{doc, kind, layer, above, params, count, message, prefs}`: add or switch a Vibrance / Curves layer in the document PhotoCraft has open, and remember the choice for new pictures; `kind: "macro"` builds the Macro stack and answers with the written PSD path |
 | `POST /api/reset` | — → `{ok}`: forget staged sources, masks and the PhotoCraft pin |
 | `GET  /api/state` | backend/PhotoCraft status, chips |
 
@@ -553,7 +592,7 @@ embedded Generate pane is the same application, at the same density.
 
 ## Backup
 
-**Last backup:** 2026-12-29 20:38 (hourly) · 2026-12-28 10:01 (48 h) · 2026-12-29 08:51 (weekly) · 2026-12-29 12:20 (GitHub)
+**Last backup:** 2026-12-30 07:33 (hourly) · 2026-12-28 10:01 (48 h) · 2026-12-29 08:51 (weekly) · 2026-12-29 20:46 (GitHub)
 
 - Mirrored off-machine hourly to `mjb_server@oldmacmini:/home/mjb_server/backups/python-project-backups/cutout-studio/` — venvs, `.git`, `__pycache__` and logs excluded; full copies land in `python-project-backup-48H/` and `python-project-backup-weekly/` beside it
 - Second copy pulled hourly by oldmacmini's own Backup Sync to `/mnt/storage/python project backups/cutout-studio/`, with its own 48 h and weekly full copies

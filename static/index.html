@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/styles.css?v=14">
+<link rel="stylesheet" href="/static/styles.css?v=15">
 </head>
 <body class="compact" data-tab="generate">
 <div id="app">
@@ -33,6 +33,7 @@
     <!-- Generate first: it is the tab that is used, Cutout is the occasional one. -->
     <button class="tab active" data-tab="generate">Generate</button>
     <button class="tab" data-tab="cutout">Cutout</button>
+    <button class="tab" data-tab="upscale">Upscale</button>
   </nav>
 
   <div id="main">
@@ -147,6 +148,33 @@
         </div>
       </div>
 
+      <!-- Upscale: flatten what PhotoCraft has open and hand it to the Clarity Upscaler (Kandinsky
+           ImageSR 2.0), then open the result in PhotoCraft as a new document beside it. -->
+      <div id="tab-upscale" hidden>
+        <div class="panel" data-panel="upscale">
+          <div class="panel-head"><h2>Upscale</h2><span class="chev">▾</span></div>
+          <div class="panel-body">
+            <div class="label pin pc" id="upcline">PhotoCraft: checking…</div>
+            <div class="field-row">
+              <span class="label">Model</span>
+              <div class="seg" id="upscalemodel">
+                <button type="button" data-engine="kandinsky" class="active">Kandinsky</button>
+                <button type="button" data-engine="seedvr2">SeedVR2</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <span class="label">Scale</span>
+              <div class="seg" id="upscaleseg">
+                <button type="button" data-scale="x2" class="active">2×</button>
+                <button type="button" data-scale="x4">4×</button>
+              </div>
+            </div>
+            <button class="btn primary" id="upscalebtn">Upscale</button>
+            <div class="label pin" id="uphint">Flattens the active PhotoCraft image (all visible layers) and opens the upscaled result as a new document.</div>
+          </div>
+        </div>
+      </div>
+
       <!-- The log is the bottom of the app: everything since it started, newest first, never
            truncated — the pane scrolls. The bar above it repeats the newest line so a failure is
            visible even with the pane folded, and the Log button still folds it. -->
@@ -163,6 +191,6 @@
     </aside>
   </div>
 </div>
-<script src="/static/app.js?v=31"></script>
+<script src="/static/app.js?v=35"></script>
 </body>
 </html>

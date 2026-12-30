@@ -18,12 +18,14 @@ Traps this module exists to not repeat (both measured on this stack):
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
 import uuid
@@ -607,7 +609,12 @@ def _detail_map(sid: str, block: int = 8) -> np.ndarray:
     while skin, cloth and a plain background stay flat. That is what decides where PhotoCraft's
     Refine Edge brush should be painted.
     """
-    with Image.open(source_path(sid)) as im:
+    return _detail_map_path(source_path(sid), block=block)
+
+
+def _detail_map_path(path: str, block: int = 8) -> np.ndarray:
+    """`_detail_map` for any image file on disk."""
+    with Image.open(path) as im:
         g = np.asarray(im.convert("L"), dtype=np.float32)
     h, w = g.shape
     ph, pw = (-h) % block, (-w) % block
@@ -630,10 +637,16 @@ def _hair_refine_strokes(sid: str, mask_id: str, size: int = 26,
     from the mask: its boundary, kept only where the luminance detail says "strands", thinned to
     one point per ~`step` px and split into separate strokes so the whole head is not one path.
     """
-    mask = _mask_array(mask_id)
-    detail = _detail_map(sid)
+    return _strokes_from_mask(_mask_array(mask_id), _detail_map(sid), size=size,
+                              detail_min=detail_min)
+
+
+def _strokes_from_mask(mask: np.ndarray, detail: np.ndarray, size: int = 26,
+                       detail_min: float = 9.0) -> list[dict]:
+    """`_hair_refine_strokes` from ready-made mask and detail arrays (mask in 0..1)."""
     # Boundary = mask pixels with a background neighbour (4-connectivity), no scipy needed.
-    m = mask.astype(bool)
+    # A boolean mask passes straight through; a soft 0..1 alpha uses its mid-point as the edge.
+    m = mask > 0.35 if mask.dtype != bool else mask.copy()
     inner = m.copy()
     inner[1:, :] &= m[:-1, :]
     inner[:-1, :] &= m[1:, :]
@@ -1362,6 +1375,243 @@ def photocraft_pull() -> dict:
             "layers": got.get("layers") or [], "photocraft": photocraft_status()}
 
 
+# ---------------------------------------------------------------- Kandinsky upscale (Clarity Upscaler app)
+# The Clarity Upscaler (comfyui-clarity-upscaler, :7864) owns the Kandinsky ImageSR 2.0 workflow. The
+# Upscale tab flattens what PhotoCraft has open — `doc_export` of a duplicate, so every visible layer,
+# mask and adjustment comes back as one picture and the original document keeps its name and path —
+# hands it to that app, waits for its render and opens the result in PhotoCraft as a new document
+# beside the original.
+_UP_CFG = CFG.get("upscaler", {}) if isinstance(CFG, dict) else {}
+UPSCALE_URL = os.path.expanduser(os.environ.get(
+    "PHOTOCRAFT_UPSCALER_URL", str(_UP_CFG.get("url") or "http://127.0.0.1:7864"))).rstrip("/")
+UPSCALE_START = os.path.expanduser(os.environ.get(
+    "PHOTOCRAFT_UPSCALER_START",
+    str(_UP_CFG.get("start") or "~/launcher-dashboard/wrappers/clarity-upscaler.sh")))
+UPSCALE_DIR = os.path.join(PHOTOCRAFT_ROOT, "photocraft-upscale")
+UPSCALE_SCALES = {"x2": "2×", "x4": "4×"}
+UPSCALE_ENGINES = {"kandinsky": "Kandinsky", "seedvr2": "SeedVR2"}
+UPSCALE_TIMEOUT = int(os.environ.get("PHOTOCRAFT_UPSCALE_TIMEOUT", "900"))
+
+
+def _upscaler_host_port() -> tuple[str, int]:
+    from urllib.parse import urlparse
+    u = urlparse(UPSCALE_URL)
+    return (u.hostname or "127.0.0.1"), int(u.port or 7864)
+
+
+def upscaler_up() -> bool:
+    """Is the Clarity Upscaler app listening?"""
+    host, port = _upscaler_host_port()
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex((host, port)) == 0
+
+
+def upscaler_status() -> dict:
+    host, port = _upscaler_host_port()
+    return {"up": upscaler_up(), "url": UPSCALE_URL, "port": port}
+
+
+def _rest_error(resp) -> str:
+    try:
+        data = resp.json()
+        return str(data.get("detail") or data.get("error") or data)[:400]
+    except ValueError:
+        return (resp.text or "")[:400]
+
+
+def ensure_upscaler(wait: float = 60.0) -> dict:
+    """Bring the Clarity Upscaler up with its launcher wrapper if it is not listening."""
+    if upscaler_up():
+        return {"up": True, "started": False, "url": UPSCALE_URL}
+    if not UPSCALE_START or not os.path.isfile(UPSCALE_START):
+        raise RuntimeError(
+            "The Clarity Upscaler app is not running and no launcher was found for it — start it "
+            f"({UPSCALE_URL}) or set upscaler.start in config.json.")
+    cmd = ["bash", UPSCALE_START] if UPSCALE_START.endswith(".sh") else [UPSCALE_START]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if upscaler_up():
+            return {"up": True, "started": True, "url": UPSCALE_URL}
+        time.sleep(0.5)
+    raise RuntimeError(
+        "The Clarity Upscaler did not start within "
+        f"{int(wait)} s — check /tmp/launcher-clarity-upscaler.log")
+
+
+def upscale_active(scale: str = "x2", engine: str = "kandinsky") -> dict:
+    """Flatten PhotoCraft's active image, upscale it (Kandinsky or SeedVR2, 2x/4x) and open the result.
+
+    "Consolidate all layers" is the composite export: what the user sees in PhotoCraft — visible
+    layers, masks, adjustments, blend modes — becomes one PNG, which is what gets upscaled. Two
+    Clarity Upscaler workflows are offered: `kandinsky` (ImageSR 2.0, kscale x2/x4) and `seedvr2`
+    (1-step diffusion restore, numeric scale 2.0/4.0). The upscaled PNG is written under
+    PhotoCraft's automation root (so it can be opened there) and opened as a new document; the
+    original document is never modified.
+    """
+    key = str(scale or "").strip().lower().replace("×", "x")
+    if key in ("2", "2x"):
+        key = "x2"
+    elif key in ("4", "4x"):
+        key = "x4"
+    if key not in UPSCALE_SCALES:
+        raise ValueError(f"unknown scale {scale!r} — use 2x or 4x")
+    eng = str(engine or "kandinsky").strip().lower()
+    if eng in ("seed", "seedvr", "seedvr2"):
+        eng = "seedvr2"
+    elif eng in ("kandinsky", "kandinsky2", "imagesr"):
+        eng = "kandinsky"
+    if eng not in UPSCALE_ENGINES:
+        raise ValueError(f"unknown upscaler {engine!r} — use kandinsky or seedvr2")
+    t0 = time.time()
+    if not _port_up():
+        raise RuntimeError(
+            "PhotoCraft is not reachable — open your picture in PhotoCraft first (launcher card "
+            "PhotoCraft), then press Upscale.")
+    ensure_upscaler()
+    os.makedirs(UPSCALE_DIR, exist_ok=True)
+    os.makedirs(PHOTOCRAFT_PULL_DIR, exist_ok=True)
+    staged = os.path.join(PHOTOCRAFT_PULL_DIR,
+                          f"upscale-source-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.png")
+
+    async def work(session):
+        doc = await _pc_doc(session)
+        if not doc.get("name"):
+            raise RuntimeError(
+                "PhotoCraft has no image open — open the picture there first, then press Upscale.")
+        if not any(l.get("visible") for l in (doc.get("layers") or [])):
+            raise RuntimeError(
+                f"PhotoCraft's document {doc.get('name')!r} has every layer hidden — turn the "
+                "layers back on and press Upscale again.")
+        await _pc_export_copy(session, staged, "Kandinsky Upscale source")
+        return {k: doc.get(k) for k in ("name", "width", "height")}
+
+    def _go():
+        return asyncio.run(_pc_bridge(work))
+
+    _raise_window()
+    time.sleep(0.6)
+    try:
+        doc = _go()
+    except Exception as first:  # noqa: BLE001
+        _raise_window()
+        try:
+            doc = _go()
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"Could not read the active PhotoCraft image — {_plain_error(e)}") from e
+
+    try:
+        if not os.path.isfile(staged) or os.path.getsize(staged) == 0:
+            raise RuntimeError("PhotoCraft's composite export wrote nothing.")
+        with open(staged, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode("ascii")
+        try:
+            r = requests.post(f"{UPSCALE_URL}/api/upload_image",
+                              json={"image": "data:image/png;base64," + b64}, timeout=120)
+        except requests.RequestException as e:
+            raise RuntimeError(f"Could not reach the Clarity Upscaler ({UPSCALE_URL}) — {e}") from e
+        if r.status_code != 200:
+            raise RuntimeError(f"Clarity Upscaler refused the image: {_rest_error(r)}")
+        image_filename = r.json().get("filename")
+
+        payload = {
+            "workflow": eng, "image_filename": image_filename,
+            "output_format": "png", "save_dir": UPSCALE_DIR, "origcopy": False,
+        }
+        if eng == "seedvr2":
+            payload["scale"] = 2.0 if key == "x2" else 4.0
+            payload["seed"] = -1
+        else:
+            payload.update({"kscale": key, "creativity": 4, "colormatch": 1.0, "overlap": 0.05})
+        try:
+            r = requests.post(f"{UPSCALE_URL}/api/generate", json=payload, timeout=120)
+        except requests.RequestException as e:
+            raise RuntimeError(f"Could not reach the Clarity Upscaler ({UPSCALE_URL}) — {e}") from e
+        if r.status_code != 200:
+            raise RuntimeError(f"Clarity Upscaler would not start the upscale: {_rest_error(r)}")
+        prompt_id = r.json().get("prompt_id")
+        if not prompt_id:
+            raise RuntimeError("Clarity Upscaler did not return a prompt id.")
+
+        deadline = time.time() + UPSCALE_TIMEOUT
+        status_data: dict = {}
+        unknown = 0
+        while time.time() < deadline:
+            try:
+                st = requests.get(f"{UPSCALE_URL}/api/status/{prompt_id}", timeout=45)
+            except requests.RequestException as e:
+                raise RuntimeError(f"Clarity Upscaler stopped answering — {e}") from e
+            if st.status_code == 200:
+                status_data = st.json()
+                state = status_data.get("status")
+                if state == "completed":
+                    break
+                if state == "error":
+                    raise RuntimeError(f"{UPSCALE_ENGINES[eng]} upscale failed: " +
+                                       str(status_data.get("error") or "unknown error"))
+                if state == "unknown":
+                    unknown += 1
+                    if unknown >= 20:
+                        raise RuntimeError("Clarity Upscaler lost the job (status unknown for 20 polls).")
+                else:
+                    unknown = 0
+            time.sleep(1.0)
+        else:
+            raise RuntimeError(f"The {UPSCALE_ENGINES[eng]} upscale did not finish within {UPSCALE_TIMEOUT} s.")
+
+        saved = status_data.get("saved") or []
+        produced = saved[0] if saved else ""
+        if not produced or not os.path.isfile(produced):
+            imgs = status_data.get("outputs") or []
+            if imgs:
+                sub = imgs[0].get("subfolder") or ""
+                produced = os.path.join(os.path.expanduser("~/comfy/ComfyUI/output"), sub,
+                                        imgs[0].get("filename", ""))
+        if not produced or not os.path.isfile(produced):
+            raise RuntimeError("The upscale finished but no output file was found.")
+
+        stem = os.path.splitext(doc.get("name") or "image")[0] + f"-{eng}-{key[1:]}x"
+        dest, _ver = _next_version(UPSCALE_DIR, stem, ".png")
+        try:
+            shutil.move(produced, dest)
+        except Exception:  # noqa: BLE001 - different filesystem: copy instead
+            shutil.copyfile(produced, dest)
+
+        with Image.open(dest) as im:
+            width, height = im.size
+
+        async def open_work(session):
+            return await _pc_open_only(session, dest)
+
+        _raise_window()
+        time.sleep(0.4)
+        try:
+            opened = asyncio.run(_pc_bridge(open_work))
+        except Exception as first:  # noqa: BLE001
+            _raise_window()
+            try:
+                opened = asyncio.run(_pc_bridge(open_work))
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(
+                    f"The upscaled picture is saved at {dest}, but PhotoCraft did not open it — "
+                    f"{_plain_error(e)}") from e
+
+        return {
+            "ok": True, "engine": eng, "scale": key, "source": doc, "path": dest,
+            "doc": opened.get("doc"), "size": [width, height],
+            "seconds": round(time.time() - t0, 1),
+            "message": (f"{UPSCALE_ENGINES[eng]} {UPSCALE_SCALES[key]} upscale of {doc.get('name')} "
+                        f"opened in PhotoCraft as {opened.get('doc')} ({width}×{height})."),
+        }
+    finally:
+        try:
+            os.remove(staged)
+        except OSError:
+            pass
+
+
 # ---------------------------------------------------------------- reference layers
 
 # A layer named "image 2" is the workflow's image_2; the number in the name IS the slot. PhotoCraft
@@ -1698,10 +1948,7 @@ def quick_export() -> dict:
         if not doc.get("name"):
             raise RuntimeError("PhotoCraft has no image open — open the picture there first, "
                                "then press Quick Export.")
-        res = await asyncio.wait_for(session.call_tool("doc_export", {"path": staged}), timeout=180)
-        txt = _text(res)
-        if "error" in txt.lower() or "not granted" in txt.lower():
-            raise RuntimeError(f"PhotoCraft would not export the document: {txt[:200]}")
+        await _pc_export_copy(session, staged, "Quick Export")
         return {k: doc.get(k) for k in ("name", "width", "height", "path")}
 
     def _go():
@@ -2289,6 +2536,15 @@ def deliver_ai_image(data: bytes, prompt: str = "", mode: Optional[str] = None,
     # A picture that has just arrived is finished the way the user left the section: the ticked
     # adjustments are added above it before the panel even reports the delivery.
     info["adjustments"] = _apply_postprocess_prefs()
+    # The Macro is the heavier finishing move: it builds the layered look and writes a PSD beside
+    # the render. A failure here must not lose the delivery that already happened.
+    if postprocess_prefs().get("macro"):
+        try:
+            info["macro"] = apply_macro(origin_path=origin or "")
+            info["adjustments"].append(MACRO_LABEL)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Macro failed after delivery: %s", _plain_error(e))
+            info["macro"] = {"error": _plain_error(e)}
     return info
 
 
@@ -2390,6 +2646,9 @@ def photocraft_adjustment_state() -> dict:
             kinds[kind] = {"count": len(layers),
                            "visible": any(bool(l.get("visible")) for l in layers),
                            "layer": layers[0].get("name") if layers else None}
+        has_macro = bool(doc.get("name")) and _macro_applied(doc)
+        kinds["macro"] = {"count": 1 if has_macro else 0, "visible": has_macro,
+                          "layer": MACRO_FILL_NAME if has_macro else None}
         return {"doc": doc.get("name"), "kinds": kinds}
     out = asyncio.run(_pc_bridge(work))
     out["prefs"] = postprocess_prefs()
@@ -2397,15 +2656,16 @@ def photocraft_adjustment_state() -> dict:
 
 
 def postprocess_prefs() -> dict:
-    """Which adjustments the user left ticked — applied to every picture that arrives afterwards."""
+    """Which post-processing items the user left ticked — applied to every picture that arrives afterwards."""
+    keys = list(ADJUSTMENT_DEFAULTS) + ["macro"]
     try:
         with open(POST_PREFS, encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, ValueError):
-        return {kind: False for kind in ADJUSTMENT_DEFAULTS}
+        return {k: False for k in keys}
     if not isinstance(raw, dict):
-        return {kind: False for kind in ADJUSTMENT_DEFAULTS}
-    return {kind: bool(raw.get(kind, False)) for kind in ADJUSTMENT_DEFAULTS}
+        return {k: False for k in keys}
+    return {k: bool(raw.get(k, False)) for k in keys}
 
 
 def set_postprocess_pref(kind: str, enabled: bool) -> dict:
@@ -2427,7 +2687,8 @@ def _apply_postprocess_prefs() -> list[str]:
     I2I render layered into a finished document) gets it switched on instead of a second copy —
     two Vibrance layers at +30 would double the effect.
     """
-    wanted = [k for k, on in postprocess_prefs().items() if on]
+    prefs = postprocess_prefs()
+    wanted = [k for k in ADJUSTMENT_DEFAULTS if prefs.get(k)]
     if not wanted:
         return []
     done: list[str] = []
@@ -2451,6 +2712,465 @@ def _apply_postprocess_prefs() -> list[str]:
         return done
 
 
+# ---------------------------------------------------------------------------------------------
+# Macro: the optional one-press finish that turns a generated render into a layered PSD.
+#
+# Modelled on the user's own hand-built document (testmontage.psd next to the render it was made
+# from): the grey studio backdrop becomes warm terracotta with a soft glow behind the subject,
+# while the subject itself is restored from the untouched original and the whole picture gets a
+# mild grade. Every step is a real PhotoCraft layer, so the exported PSD stays editable.
+#
+# Layer stack, bottom to top:
+#   Layer 0                 the render (untouched)
+#   Layer 2 copy            solid #164F8C fill, Color blend — greys take this hue
+#   Hue/Saturation 1        hue +169, sat -20, lightness -42 — rotates that blue to terracotta
+#   Levels 1                gamma 9.99 through a soft radial mask — the glow on the backdrop
+#   Brightness/Contrast 1   brightness +21
+#   Layer 0 copy            the original again, masked to the subject — the person keeps his colours
+#   Color and vibrance 1    vibrance +30
+#   Curves 1                the house curve, same points as the Curves post-processing layer
+#
+# The radial mask geometry is the one fitted to the reference PSD against a 960 px wide render and
+# scales with the document width / height.
+# ---------------------------------------------------------------------------------------------
+MACRO_LABEL = "Macro"
+MACRO_FILL_NAME = "Layer 2 copy"
+MACRO_COPY_NAME = "Layer 0 copy"
+
+MACRO_RECIPE = {
+    "fill": "#164F8C",
+    "hue_saturation": {"hue": 169, "saturation": -20, "lightness": -42},
+    "levels": {"gamma": 9.99},
+    "glow": {"cx": 0.479, "cy": 0.326, "radius": 0.75, "from": "#a0a0a0", "to": "#000000"},
+    "brightness_contrast": {"brightness": 21, "contrast": 0},
+    "curves": ADJUSTMENT_DEFAULTS["curves"],
+}
+
+
+def _macro_applied(doc: dict) -> bool:
+    """Does this document already carry the Macro's first layer (the Color-blend solid fill)?"""
+    return any(l.get("name") == MACRO_FILL_NAME and str(l.get("blend", "")).lower() == "color"
+               for l in (doc.get("layers") or []))
+
+
+async def _pc_run_checked(session, cmd: str, params: dict, timeout: float = 180.0):
+    """`_pc_run`, but a refusal raises instead of returning an error the caller has to spot."""
+    res = await _pc_run(session, cmd, params, timeout=timeout)
+    txt = _text(res).strip()
+    payload: Any = None
+    if txt:
+        try:
+            payload = json.loads(txt)
+        except ValueError:
+            payload = None
+    if isinstance(payload, dict) and payload.get("error"):
+        raise RuntimeError(f"PhotoCraft refused {cmd}: {payload['error']}")
+    if getattr(res, "isError", False):
+        raise RuntimeError(f"PhotoCraft refused {cmd}: {txt[:200]}")
+    return payload if payload is not None else txt
+
+
+async def _pc_new_layer(session, cmd: str, params: dict, timeout: float = 180.0):
+    """Run a layer-creating command and return the id of the layer it added."""
+    doc = await _pc_doc(session)
+    known = {l.get("id") for l in (doc.get("layers") or [])}
+    payload = await _pc_run_checked(session, cmd, params, timeout=timeout)
+    new_id = payload.get("layer") if isinstance(payload, dict) else None
+    if new_id is None:
+        after = await _pc_doc(session)
+        fresh = [l.get("id") for l in (after.get("layers") or []) if l.get("id") not in known]
+        new_id = fresh[0] if fresh else None
+    if new_id is None:
+        raise RuntimeError(f"PhotoCraft ran {cmd} but no new layer appeared in the document")
+    return new_id
+
+
+async def _pc_macro_mask_alpha(session, layer_id: int) -> np.ndarray:
+    """The layer's mask as a 0..1 array, read back through PhotoCraft itself.
+
+    Isolating the masked layer and exporting the document as PNG keeps the transparency, and the
+    alpha channel is exactly the layer mask. The export goes through `_pc_export_copy` so the
+    user's document is not renamed; every layer's visibility is put back afterwards.
+    """
+    os.makedirs(PHOTOCRAFT_QUICK_DIR, exist_ok=True)
+    staged = os.path.join(PHOTOCRAFT_QUICK_DIR, f"macro-mask-{uuid.uuid4().hex[:6]}.png")
+    doc = await _pc_doc(session)
+    shown = [l["id"] for l in (doc.get("layers") or []) if l.get("visible")]
+    try:
+        await _pc_run_checked(session, "layer.showOnly", {"layer": layer_id}, timeout=60)
+        await _pc_export_copy(session, staged, "Macro mask preview")
+        with Image.open(staged) as im:
+            return np.asarray(im.convert("RGBA"), dtype=np.float32)[..., 3] / 255.0
+    finally:
+        for lid in shown:
+            try:
+                await _pc_run(session, "layer.showLayers", {"layer": lid}, timeout=30)
+            except Exception:  # noqa: BLE001 - visibility restore is best effort
+                pass
+        try:
+            os.remove(staged)
+        except OSError:
+            pass
+
+
+def _macro_bg_points(render_path: str) -> list[list[int]]:
+    """Two background sample points for the Macro's Color Range mask: a flat spot near the top and near the bottom.
+
+    The user's own recipe for the reference document: Color Range sampled from two background
+    points (one near the top, one near the bottom), then the selection inverted. The render is a
+    smooth backdrop behind a detailed subject, so the flattest 13x13 patch in a band near the top
+    edge and the flattest one in a band near the bottom edge are backdrop points on any picture.
+    """
+    with Image.open(render_path) as im:
+        rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
+    h, w = rgb.shape[:2]
+    step = max(6, w // 80)
+
+    def flattest(rows: range, cols: list[int]) -> list[int]:
+        best: Optional[tuple[float, int, int]] = None
+        for y in rows:
+            for x in cols:
+                patch = rgb[max(0, y - 6):min(h, y + 7), max(0, x - 6):min(w, x + 7)]
+                if patch.size == 0:
+                    continue
+                lum = patch.mean(axis=2)
+                score = (float(patch.std(axis=(0, 1)).mean())
+                         + float(np.abs(np.diff(lum, axis=1)).mean()) * 2.0
+                         + float(np.abs(np.diff(lum, axis=0)).mean()) * 2.0)
+                if best is None or score < best[0]:
+                    best = (score, x, y)
+        return [best[1], best[2]] if best else [3, 3]
+
+    # Sample in the outer margins only: a plain backdrop lives at the edges, while cloth folds and
+    # skin in the middle of the picture can be just as flat and would poison the Color Range.
+    edge = max(8, int(w * 0.06))
+    top_cols = list(range(3, max(4, edge), step)) + list(range(max(4, w - edge), w - 3, step))
+    bot_edge = max(8, int(w * 0.04))
+    bot_cols = list(range(3, max(4, bot_edge), step)) + list(range(max(4, w - bot_edge), w - 3, step))
+    top = flattest(range(max(2, h // 100), max(3, int(h * 0.06)), max(2, h // 200)), top_cols)
+    bottom = flattest(range(int(h * 0.88), max(int(h * 0.88) + 1, h - 3), max(2, h // 200)), bot_cols)
+    return [top, bottom]
+
+
+async def _pc_macro_subject_layer(session, base_id: int,
+                                  render_path: Optional[str] = None) -> int:
+    """Step 5 of the Macro: an untouched copy of the render masked to the subject.
+
+    The reference document's recipe: Select ▸ Color Range sampled from two background points
+    (one near the top, one near the bottom), invert the selection, then reveal it as the layer
+    mask. Color Range follows the backdrop's tonal gradient rather than guessing an outline, so
+    the mask covers the whole figure (sleeves, dress, clutch) and keeps the soft fringe where hair
+    meets the backdrop. The user corrected a few leftover wrong spots with the brush; here a
+    failed Color Range falls back to Select Subject + Refine Edge with hair strokes instead.
+    """
+    if render_path and os.path.isfile(render_path):
+        try:
+            pts = _macro_bg_points(render_path)
+            doc = await _pc_doc(session)
+            if doc.get("hasSelection"):
+                await _pc_run(session, "select.deselect", {})
+            await _pc_run_checked(session, "layer.select", {"layer": base_id}, timeout=60)
+            await _pc_run_checked(session, "select.colorRange",
+                                  {"points": pts, "fuzziness": 40, "sampleAllLayers": False},
+                                  timeout=180)
+            await _pc_run_checked(session, "select.inverse", {}, timeout=120)
+            layer = await _pc_new_layer(session, "layer.duplicate",
+                                        {"layer": base_id, "name": MACRO_COPY_NAME})
+            await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": layer}, timeout=60)
+            await _pc_run_checked(session, "layer.layerMask.revealSelection",
+                                  {"layer": layer}, timeout=120)
+            log.info("Macro subject mask: Color Range from background points %s / %s", pts[0], pts[1])
+            return layer
+        except Exception as e:  # noqa: BLE001 - fall back to the selection-based mask
+            log.warning("Macro Color Range mask failed, using Select Subject + Refine Edge: %s",
+                        _plain_error(e))
+            try:
+                await _pc_run(session, "select.deselect", {})
+            except Exception:  # noqa: BLE001
+                pass
+    return await _pc_macro_refine_subject_layer(session, base_id, render_path)
+
+
+async def _pc_macro_refine_subject_layer(session, base_id: int,
+                                         render_path: Optional[str] = None) -> int:
+    """Fallback mask for the Macro: Select Subject + Refine Edge with hair-brush strokes.
+
+    Select Subject gives the silhouette; PhotoCraft's Refine Edge (smart radius) softens the
+    outline; and its Refine Edge *brush* — strokes painted along the boundary where the image has
+    hair-like detail — is the part that actually pulls individual strands out of the render. The
+    strokes use the Cutout tab's hair-refine recipe: the mask alpha is read back, local luminance
+    detail is measured on the render, and the boundary points where detail says "strands" become
+    brush strokes. Refine Edge writes onto a fresh copy each time (hiding its source); the working
+    copies are deleted at the end and the final masked layer takes the Macro's name.
+    """
+    dup = await _pc_new_layer(session, "layer.duplicate",
+                              {"layer": base_id, "name": "Macro subject (working)"})
+    await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": dup}, timeout=60)
+    await _pc_run_checked(session, "layer.select", {"layer": dup}, timeout=60)
+    await _pc_run_checked(session, "select.subject", {}, timeout=240)
+    edge = {"radius": 2.0, "smartRadius": True, "smooth": 4, "feather": 0.3,
+            "contrast": 10, "shiftEdge": 0, "decontaminate": True, "amount": 60,
+            "output": "layerMask"}
+    before = {l.get("id") for l in ((await _pc_doc(session)).get("layers") or [])}
+    payload = await _pc_run_checked(session, "select.refineEdge", dict(edge), timeout=240)
+    first = payload.get("layer") if isinstance(payload, dict) else None
+    if first is None:
+        after = await _pc_doc(session)
+        added = [l.get("id") for l in (after.get("layers") or []) if l.get("id") not in before]
+        first = added[0] if added else None
+    if first is None:
+        raise RuntimeError("PhotoCraft's Refine Edge did not produce a masked layer")
+    final = first
+
+    if render_path and os.path.isfile(render_path):
+        try:
+            mask = await _pc_macro_mask_alpha(session, first)
+            detail = _detail_map_path(render_path)
+            if mask.shape == detail.shape:
+                strokes = _strokes_from_mask(mask, detail)
+                if strokes:
+                    await _pc_run_checked(session, "layer.select", {"layer": first}, timeout=60)
+                    await _pc_run_checked(session, "select.loadSelection",
+                                          {"channel": "mask", "layer": first}, timeout=60)
+                    before = {l.get("id") for l in ((await _pc_doc(session)).get("layers") or [])}
+                    payload = await _pc_run_checked(
+                        session, "select.refineEdge", dict(edge, refineStrokes=strokes),
+                        timeout=240)
+                    second = payload.get("layer") if isinstance(payload, dict) else None
+                    if second is None:
+                        after = await _pc_doc(session)
+                        added = [l.get("id") for l in (after.get("layers") or [])
+                                 if l.get("id") not in before]
+                        second = added[0] if added else None
+                    if second:
+                        final = second
+                    log.info("Macro hair refine: %d stroke(s) over %d point(s)",
+                             len(strokes), sum(len(st["points"]) for st in strokes))
+            else:
+                log.info("Macro hair refine skipped: mask %s vs render %s", mask.shape, detail.shape)
+        except Exception as e:  # noqa: BLE001 - a coarser mask beats no Macro
+            log.warning("Macro hair refine failed, keeping the Refine Edge mask: %s",
+                        _plain_error(e))
+
+    for dead in (dup, first):
+        if dead != final:
+            try:
+                await _pc_run_checked(session, "layer.delete", {"layer": dead}, timeout=60)
+            except Exception as e:  # noqa: BLE001 - a hidden leftover is cosmetic
+                log.warning("Macro: could not delete working layer %s: %s", dead, _plain_error(e))
+    await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": final}, timeout=60)
+    await _pc_run_checked(session, "layer.renameLayer",
+                          {"layer": final, "name": MACRO_COPY_NAME}, timeout=60)
+    return final
+
+
+async def _pc_apply_macro(session, render_path: Optional[str] = None) -> dict:
+    """Build the Macro's layer stack on the open document, above its bottom pixel layer."""
+    doc = await _pc_doc(session)
+    if not doc.get("name"):
+        raise RuntimeError("PhotoCraft has no document open — deliver a render first")
+    if _macro_applied(doc):
+        return {"doc": doc.get("name"), "already": True,
+                "layers": [l.get("name") for l in (doc.get("layers") or [])]}
+    layers = doc.get("layers") or []
+    base = next((l for l in reversed(layers) if l.get("kind") == "Pixel"), None)
+    if not base:
+        raise RuntimeError(f"{doc.get('name')!r} has no pixel layer to work on")
+    width = int(doc.get("width") or 0)
+    height = int(doc.get("height") or 0)
+    if doc.get("hasSelection"):
+        await _pc_run(session, "select.deselect", {})
+    await _pc_run_checked(session, "layer.select", {"layer": base["id"]}, timeout=60)
+
+    # 1. solid colour fill, Color blend — the hue carrier under the hue shift
+    fill_id = await _pc_new_layer(session, "layer.newFillLayer.solidColor",
+                                  {"color": MACRO_RECIPE["fill"]})
+    await _pc_run_checked(session, "layer.layerStyle.blendingOptions",
+                          {"layer": fill_id, "blend": "color"}, timeout=60)
+    await _pc_run_checked(session, "layer.renameLayer",
+                          {"layer": fill_id, "name": MACRO_FILL_NAME}, timeout=60)
+
+    # 2. hue shift: blue backdrop -> terracotta
+    await _pc_new_layer(session, "layer.newAdjustmentLayer.hueSaturation",
+                        dict(MACRO_RECIPE["hue_saturation"]))
+
+    # 3. Levels glow, masked by a soft radial gradient centred behind the head/shoulders
+    levels_id = await _pc_new_layer(session, "layer.newAdjustmentLayer.levels",
+                                    dict(MACRO_RECIPE["levels"]))
+    glow = MACRO_RECIPE["glow"]
+    cx, cy, rad = round(width * glow["cx"]), round(height * glow["cy"]), round(width * glow["radius"])
+    await _pc_run_checked(session, "paint.gradient", {
+        "layer": levels_id, "target": "mask", "style": "radial",
+        "from": [cx, cy], "to": [cx + rad, cy],
+        "colors": [glow["from"], glow["to"]], "opacity": 100, "mode": "normal",
+    }, timeout=120)
+
+    # 4. overall brightness lift
+    await _pc_new_layer(session, "layer.newAdjustmentLayer.brightnessContrast",
+                        dict(MACRO_RECIPE["brightness_contrast"]))
+
+    # 5. the original again, masked to the subject so the person keeps his own colours
+    await _pc_macro_subject_layer(session, base["id"], render_path)
+
+    # 6. finishing grade on top of everything, subject included
+    await _pc_new_layer(session, "layer.newAdjustmentLayer.vibrance",
+                        {"vibrance": 30, "saturation": 0})
+    await _pc_new_layer(session, "layer.newAdjustmentLayer.curves",
+                        dict(MACRO_RECIPE["curves"]))
+
+    after = await _pc_doc(session)
+    if after.get("hasSelection"):
+        try:
+            await _pc_run(session, "select.deselect", {})
+        except Exception:  # noqa: BLE001 - the selection is cosmetic here
+            pass
+    return {"doc": after.get("name"), "already": False,
+            "layers": [l.get("name") for l in (after.get("layers") or [])]}
+
+
+async def _pc_export_copy(session, staged: str, copy_name: str = "PhotoCraft export") -> None:
+    """Export the active document to `staged` without changing the document itself.
+
+    `doc_export` behaves like Save As: it re-points and renames the document to the exported file.
+    Exporting the delivered document straight to its staging path (which is then deleted) left it
+    named after the temp file, so Quick Export and the Macro could no longer map the tab back to
+    the render it came from. Duplicating first (a full layered copy, no path of its own), exporting
+    the copy and closing it leaves the user's document and its file identity exactly as they were.
+    """
+    duped = False
+    try:
+        res = await _pc_run_checked(session, "image.duplicate",
+                                    {"name": copy_name, "mergedOnly": False}, timeout=120)
+        duped = True
+    except Exception as e:  # noqa: BLE001 - fall back to exporting the document itself
+        log.warning("could not duplicate the document for export (%s) — exporting it directly",
+                    _plain_error(e))
+    try:
+        res = await asyncio.wait_for(session.call_tool("doc_export", {"path": staged}), timeout=240)
+        txt = _text(res)
+        if "error" in txt.lower() or "not granted" in txt.lower() or "refused" in txt.lower():
+            raise RuntimeError(f"PhotoCraft would not export the document: {txt[:200]}")
+    finally:
+        if duped:
+            try:
+                await asyncio.wait_for(session.call_tool("doc_close", {}), timeout=60)
+            except Exception as e:  # noqa: BLE001 - a stray tab is cosmetic
+                log.warning("could not close the export copy: %s", _plain_error(e))
+
+
+def _macro_psd_dest(doc: dict, origin: Optional[str] = None) -> str:
+    """Where the Macro's PSD goes: beside the ComfyUI render, else beside the document's file."""
+    doc_path = doc.get("path") or ""
+    if not origin and doc_path:
+        origins = _origin_map()
+        origin = origins.get(os.path.abspath(doc_path)) or origins.get(os.path.basename(doc_path))
+    if origin and not os.path.isfile(origin):
+        origin = None
+    target = origin or doc_path
+    if not target or not os.path.isdir(os.path.dirname(target)):
+        folder = PHOTOCRAFT_AI_DIR
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, os.path.basename(doc_path) or (doc.get("name") or "macro.png"))
+    folder = os.path.dirname(target)
+    stem = os.path.splitext(os.path.basename(target))[0] or "macro"
+    dest, _version = _next_version(folder, stem, ".psd")
+    return dest
+
+
+def apply_macro(origin_path: Optional[str] = None) -> dict:
+    """Apply the Macro to the document PhotoCraft has open and write the layered PSD beside its render.
+
+    `origin_path` is the ComfyUI render the document was delivered from, when the caller knows it
+    (a fresh delivery); otherwise the document's own path is mapped back through the origin table,
+    the same way Quick Export finds where its picture belongs.
+    """
+    if not _port_up():
+        raise RuntimeError(
+            "PhotoCraft is not reachable — open its launcher card (PhotoCraft) so it runs drivable, "
+            "then try the Macro again.")
+    os.makedirs(PHOTOCRAFT_QUICK_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    staged = os.path.join(PHOTOCRAFT_QUICK_DIR,
+                          f"macro-{stamp}-{uuid.uuid4().hex[:4]}.psd")
+
+    async def work(session):
+        doc = await _pc_doc(session)
+        if not doc.get("name"):
+            raise RuntimeError("PhotoCraft has no document open — deliver or open a picture first.")
+        render = origin_path
+        if not render:
+            doc_path = doc.get("path") or ""
+            origins = _origin_map()
+            render = (origins.get(os.path.abspath(doc_path)) or origins.get(doc_path)
+                      or origins.get(os.path.basename(doc_path)) or "")
+            if not render and doc_path and os.path.isfile(doc_path):
+                render = doc_path
+        info = await _pc_apply_macro(session, render)
+        await _pc_export_copy(session, staged, "Macro export")
+        return doc, info
+
+    def _go():
+        return asyncio.run(_pc_bridge(work))
+
+    _raise_window()
+    time.sleep(0.6)
+    try:
+        doc, info = _go()
+    except Exception as first:  # noqa: BLE001
+        _raise_window()
+        try:
+            doc, info = _go()
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"Could not apply the Macro — {_plain_error(e)}") from e
+
+    if not os.path.isfile(staged) or os.path.getsize(staged) == 0:
+        raise RuntimeError(f"PhotoCraft reported a successful export but wrote nothing to {staged}.")
+    dest = _macro_psd_dest(doc, origin_path)
+    try:
+        shutil.copyfile(staged, dest)
+    finally:
+        try:
+            os.remove(staged)
+        except OSError:
+            pass
+    if not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+        raise RuntimeError(f"The export wrote nothing to {dest}.")
+    return {"kind": "macro", "doc": doc.get("name"), "psd": dest, "bytes": os.path.getsize(dest),
+            "already": bool(info.get("already")), "layers": info.get("layers") or [],
+            "message": (f"Macro was already in {doc.get('name')} — PSD written to {dest}."
+                        if info.get("already") else
+                        f"Macro applied in {doc.get('name')} — PSD saved to {dest}.")}
+
+
+def photocraft_macro(action: str = "apply", enabled: Optional[bool] = None) -> dict:
+    """The Macro's Post-processing checkbox and button.
+
+    action: "apply"/"add"/"enable" — run the Macro on the open document now and write the PSD;
+            "toggle" — the checkbox: ticked remembers the choice for new pictures *and* runs the
+                       Macro on the open document; unticked only remembers the choice off
+                       (layers already in a document are not touched);
+            "pref"   — remember the choice only;
+            "state"  — what the document carries now, plus the standing choice.
+    """
+    action = (action or "apply").lower()
+    if action == "state":
+        return photocraft_adjustment_state()
+    if action == "pref":
+        return {"kind": "macro", "action": action,
+                "prefs": set_postprocess_pref("macro", bool(enabled))}
+    if action in ("toggle", "disable") and not enabled:
+        prefs = set_postprocess_pref("macro", False)
+        return {"kind": "macro", "action": action, "prefs": prefs,
+                "message": "Macro is off for new pictures — layers already in a document stay."}
+    if action in ("apply", "add", "enable", "toggle"):
+        prefs = set_postprocess_pref("macro", True) if action == "toggle" else postprocess_prefs()
+        out = apply_macro()
+        out["action"] = action
+        out["prefs"] = prefs
+        return out
+    raise RuntimeError(f"Unknown Macro action {action!r} — use apply, toggle, pref or state.")
+
+
 def photocraft_adjustment(action: str = "add", kind: str = "",
                           enabled: Optional[bool] = None) -> dict:
     """Add or switch a post-processing adjustment layer in the document PhotoCraft has open.
@@ -2471,6 +3191,8 @@ def photocraft_adjustment(action: str = "add", kind: str = "",
     if action == "prefs":
         return {"prefs": postprocess_prefs()}
     kind = (kind or "").lower()
+    if kind == "macro":
+        return photocraft_macro(action, enabled)
     if kind not in ADJUSTMENT_DEFAULTS:
         raise RuntimeError(f"Unknown adjustment {kind!r} — Post-processing offers "
                            + " and ".join(ADJUSTMENT_LABELS.values()) + ".")

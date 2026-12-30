@@ -49,6 +49,11 @@ const el = {
   aimode: $('#aimode'),
   tabcutout: $('#tab-cutout'),
   tabgenerate: $('#tab-generate'),
+  tabupscale: $('#tab-upscale'),
+  upscalebtn: $('#upscalebtn'),
+  upcline: $('#upcline'),
+  upscaleseg: [...document.querySelectorAll('#upscaleseg button')],
+  upscalemodel: [...document.querySelectorAll('#upscalemodel button')],
 };
 
 const state = {
@@ -63,6 +68,9 @@ const state = {
   view: 'original',
   zoom: 'fit',
   busy: false,
+  scale: 'x2',      // upscale factor for the Upscale tab (x2 | x4)
+  engine: 'kandinsky', // upscale model: kandinsky | seedvr2
+  upbusy: false,
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -122,6 +130,7 @@ function setBusy(on, label) {
   el.find.disabled = on;
   el.pcfile.disabled = on || !state.mask;
   if (el.qe) el.qe.disabled = on;
+  if (el.upscalebtn) el.upscalebtn.disabled = on || state.upbusy;
   el.find.textContent = on ? (label || 'Working…') : 'Execute Cutout';
 }
 
@@ -477,24 +486,29 @@ async function quickExport() {
 
 async function refreshPc() {
   if (!el.pcline) return;
+  const setPcLine = (text, color) => {
+    [el.pcline, el.upcline].forEach((n) => {
+      if (!n) return;
+      n.textContent = text;
+      n.style.color = color || '';
+    });
+  };
   try {
     const s = await (await fetch('/api/photocraft/doc')).json();
     if (!s.control_up) {
-      el.pcline.textContent = s.running
+      setPcLine(s.running
         ? 'PhotoCraft: open, but without its control server — quit it (Ctrl+Q) to let this app drive it'
-        : 'PhotoCraft: closed — a press starts it';
-      el.pcline.style.color = s.running ? 'var(--pink)' : '';
+        : 'PhotoCraft: closed — a press starts it', s.running ? 'var(--pink)' : '');
       return;
     }
     const d = s.doc;
     if (!d || !d.name) {
-      el.pcline.textContent = 'PhotoCraft: empty document — open a picture there';
+      setPcLine('PhotoCraft: empty document — open a picture there');
       return;
     }
     const sel = d.hasSelection ? ' · has a selection' : '';
     state.liveDoc = d.name;
-    el.pcline.textContent = `PhotoCraft: ${d.name} · ${d.width}×${d.height}${sel}`;
-    el.pcline.style.color = '';
+    setPcLine(`PhotoCraft: ${d.name} · ${d.width}×${d.height}${sel}`);
     if (state.pin && state.pin.doc !== d.name) {
       el.pinline.textContent = `PhotoCraft now shows ${d.name} — press From PhotoCraft to switch`;
       el.pinline.style.color = 'var(--pink)';
@@ -504,7 +518,7 @@ async function refreshPc() {
     }
     return s;
   } catch (e) {
-    el.pcline.textContent = 'PhotoCraft: status unavailable';
+    setPcLine('PhotoCraft: status unavailable');
   }
   return null;
 }
@@ -643,7 +657,7 @@ window.addEventListener('resize', () => draw());
 // ---------------------------------------------------------------------------------------------
 // The engine's port is the server's business (config.json ai_engine.port / PHOTOCRAFT_AI_ENGINE_PORT);
 // /api/ai/status reports it, so this page never hardcodes one.
-let ENGINE_PORT = 7866;
+let ENGINE_PORT = 7957;
 
 function engineUrl() {
   // same host the panel was served from, so this works over the tailnet too
@@ -688,15 +702,60 @@ async function loadEngineFrame() {
 }
 
 function switchTab(name, remember = true) {
-  const gen = name === 'generate';
-  document.body.dataset.tab = gen ? 'generate' : 'cutout';
-  el.tabcutout.hidden = gen;
-  el.tabgenerate.hidden = !gen;
-  el.tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
-  el.brandsub.textContent = gen ? 'generate · send to PhotoCraft' : 'make · cut out';
-  if (remember) localStorage.setItem('cutout-tab', name);
-  if (gen) loadEngineFrame();
+  const tab = ['generate', 'cutout', 'upscale'].includes(name) ? name : 'cutout';
+  document.body.dataset.tab = tab;
+  el.tabcutout.hidden = tab !== 'cutout';
+  el.tabgenerate.hidden = tab !== 'generate';
+  if (el.tabupscale) el.tabupscale.hidden = tab !== 'upscale';
+  el.tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  const subs = {
+    generate: 'generate · send to PhotoCraft',
+    cutout: 'make · cut out',
+    upscale: 'upscale · new PhotoCraft tab',
+  };
+  el.brandsub.textContent = subs[tab];
+  if (remember) { try { localStorage.setItem('cutout-tab', tab); } catch (e) { /* private mode */ } }
+  if (tab === 'generate') loadEngineFrame();
+  else if (tab === 'upscale') { refreshPc(); draw(); }
   else draw();
+  if (el.upscalebtn) el.upscalebtn.disabled = state.upbusy || state.busy;
+}
+
+/* ---- AI upscale (Clarity Upscaler app: Kandinsky ImageSR or SeedVR2) ------------------------
+ * One press: the server exports what PhotoCraft has open as a flattened composite (every visible
+ * layer and adjustment), the Clarity Upscaler runs the chosen workflow at 2x or 4x, and the
+ * finished PNG is opened in PhotoCraft as a new document beside the original. The request stays
+ * open until the render lands, so the button carries the busy state. */
+function setUpBusy(on, label) {
+  state.upbusy = on;
+  if (!el.upscalebtn) return;
+  el.upscalebtn.disabled = on || state.busy;
+  el.upscalebtn.textContent = on ? (label || 'Upscaling…') : 'Upscale';
+  [...el.upscaleseg, ...el.upscalemodel].forEach((b) => { b.disabled = on || state.busy; });
+}
+
+async function upscaleNow() {
+  if (state.upbusy || state.busy) return;
+  const scale = state.scale === 'x4' ? 'x4' : 'x2';
+  const engine = state.engine === 'seedvr2' ? 'seedvr2' : 'kandinsky';
+  const engineName = engine === 'seedvr2' ? 'SeedVR2' : 'Kandinsky';
+  const scaleName = scale === 'x4' ? '4×' : '2×';
+  setUpBusy(true, `Upscaling ${scaleName}…`);
+  status(`<span class="meta">Upscale</span> consolidating the PhotoCraft image and running ${engineName} ${scaleName}…`, 'warn');
+  try {
+    const res = await post('/api/upscale', { scale, engine });
+    const size = Array.isArray(res.size) ? ` (${res.size[0]}×${res.size[1]})` : '';
+    const src = res.source && res.source.name ? res.source.name : 'image';
+    const secs = res.seconds ? ` in ${res.seconds} s` : '';
+    status(`<span class="meta">Upscale</span> ${engineName} ${scaleName}: ${src} → opened in PhotoCraft as <b>${res.doc}</b>${size}${secs}.`, 'ok');
+    state.liveDoc = res.doc;
+    refreshPc();
+  } catch (e) {
+    status('<span class="meta">Upscale</span> ' + e.message, 'bad');
+    refreshPc();
+  } finally {
+    setUpBusy(false);
+  }
 }
 
 // A finished render announces itself; open it in PhotoCraft the way the user chose.
@@ -722,7 +781,11 @@ window.addEventListener('message', async (ev) => {
       status(`<span class="meta">AI</span> added as a new layer “${res.layer_name}”${over} in <b>${res.doc}</b> — the original layer is untouched.`, 'ok');
     } else {
       const size = Array.isArray(res.size) && res.size[0] ? ` (${res.size[0]}×${res.size[1]})` : '';
-      status(`<span class="meta">AI</span> opened in PhotoCraft as <b>${res.doc}</b>${size}.`, 'ok');
+      const macro = res.macro
+        ? (res.macro.psd ? ` Macro PSD: <b>${(res.macro.psd.split('/').pop())}</b>`
+                          : (res.macro.error ? ` Macro failed: ${res.macro.error}` : ''))
+        : '';
+      status(`<span class="meta">AI</span> opened in PhotoCraft as <b>${res.doc}</b>${size}.${macro}`, res.macro && res.macro.error ? 'warn' : 'ok');
     }
     state.liveDoc = res.doc;
     updatePinUi();
@@ -843,6 +906,17 @@ window.addEventListener('message', async (ev) => {
 });
 
 el.tabs.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+el.upscaleseg.forEach((b) => b.addEventListener('click', () => {
+  state.scale = b.dataset.scale === 'x4' ? 'x4' : 'x2';
+  el.upscaleseg.forEach((x) => x.classList.toggle('active', x === b));
+  try { localStorage.setItem('cutout-upscale-scale', state.scale); } catch (e) { /* private mode */ }
+}));
+el.upscalemodel.forEach((b) => b.addEventListener('click', () => {
+  state.engine = b.dataset.engine === 'seedvr2' ? 'seedvr2' : 'kandinsky';
+  el.upscalemodel.forEach((x) => x.classList.toggle('active', x === b));
+  try { localStorage.setItem('cutout-upscale-engine', state.engine); } catch (e) { /* private mode */ }
+}));
+if (el.upscalebtn) el.upscalebtn.addEventListener('click', upscaleNow);
 el.aimode.addEventListener('change', async () => {
   try {
     await fetch('/api/ai/mode', {
@@ -918,7 +992,16 @@ initPanels();
 updateRefineRows();
 setPreview(localStorage.getItem('cutout-preview') === '1', false);
 // Generate is the first tab now, so that is where a fresh profile lands; a remembered choice wins.
-switchTab(localStorage.getItem('cutout-tab') === 'cutout' ? 'cutout' : 'generate', false);
+if (localStorage.getItem('cutout-upscale-scale') === 'x4') {
+  state.scale = 'x4';
+  el.upscaleseg.forEach((b) => b.classList.toggle('active', b.dataset.scale === 'x4'));
+}
+if (localStorage.getItem('cutout-upscale-engine') === 'seedvr2') {
+  state.engine = 'seedvr2';
+  el.upscalemodel.forEach((b) => b.classList.toggle('active', b.dataset.engine === 'seedvr2'));
+}
+const savedTab = localStorage.getItem('cutout-tab');
+switchTab(['generate', 'cutout', 'upscale'].includes(savedTab) ? savedTab : 'generate', false);
 engineStatus();
 initState();
 autoPull();
