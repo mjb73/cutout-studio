@@ -232,7 +232,10 @@ def cutout_adjustment(action: str = "add", kind: str = "vibrance",
 
 
 @mcp.tool()
-def cutout_upscale(scale: str = "x2", engine: str = "kandinsky") -> str:
+def cutout_upscale(scale: str = "x2", engine: str = "kandinsky", artifact_fix: bool = True,
+                   origcopy: str = "off", creativity: Optional[int] = None,
+                   colormatch: Optional[float] = None, overlap: Optional[float] = None,
+                   seed: Optional[int] = None) -> str:
     """Flatten PhotoCraft's active image, upscale it (Kandinsky or SeedVR2, 2x/4x) and open the result.
 
     scale: "2x" or "4x". engine: "kandinsky" (ImageSR 2.0) or "seedvr2" (1-step diffusion restore).
@@ -242,7 +245,8 @@ def cutout_upscale(scale: str = "x2", engine: str = "kandinsky") -> str:
     path and size.
     """
     try:
-        return _json(svc.upscale_active(scale, engine))
+        return _json(svc.upscale_active(scale, engine, artifact_fix, origcopy,
+                                        creativity, colormatch, overlap, seed))
     except (RuntimeError, ValueError, OSError) as e:
         raise RuntimeError(str(e)) from e
 
@@ -452,7 +456,7 @@ class AdjustmentIn(BaseModel):
 
 @app.post("/api/photocraft/adjustment")
 def api_pc_adjustment(body: AdjustmentIn) -> JSONResponse:
-    """Add or switch a post-processing item (Vibrance, Curves, Macro) in the open document."""
+    """Add or switch a post-processing item (Vibrance, Curves, Finish) in the open document."""
     try:
         return JSONResponse(svc.photocraft_adjustment(body.action, body.kind, body.enabled))
     except RuntimeError as e:
@@ -464,6 +468,12 @@ def api_pc_adjustment(body: AdjustmentIn) -> JSONResponse:
 class UpscaleIn(BaseModel):
     scale: str = "x2"              # x2 | x4
     engine: str = "kandinsky"     # kandinsky | seedvr2
+    artifact_fix: Optional[bool] = True  # Clarity's de-halo + grain pass
+    origcopy: str = "off"         # off | also | only (Clarity's Original-size Copy)
+    creativity: Optional[int] = None     # Kandinsky 0..8
+    colormatch: Optional[float] = None   # Kandinsky 0..1
+    overlap: Optional[float] = None      # Kandinsky 0..0.5
+    seed: Optional[int] = None           # SeedVR2 (None / -1 = random)
 
 
 @app.get("/api/upscale/status")
@@ -476,7 +486,9 @@ def api_upscale_status() -> JSONResponse:
 def api_upscale(body: UpscaleIn) -> JSONResponse:
     """Flatten the active PhotoCraft image, upscale it with Kandinsky or SeedVR2 and open the new document."""
     try:
-        return JSONResponse(svc.upscale_active(body.scale, body.engine))
+        return JSONResponse(svc.upscale_active(
+            body.scale, body.engine, body.artifact_fix, body.origcopy,
+            body.creativity, body.colormatch, body.overlap, body.seed))
     except ValueError as e:
         raise HTTPException(400, str(e))
     except RuntimeError as e:

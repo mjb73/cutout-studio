@@ -1441,7 +1441,10 @@ def ensure_upscaler(wait: float = 60.0) -> dict:
         f"{int(wait)} s — check /tmp/launcher-clarity-upscaler.log")
 
 
-def upscale_active(scale: str = "x2", engine: str = "kandinsky") -> dict:
+def upscale_active(scale: str = "x2", engine: str = "kandinsky",
+                         artifact_fix: Optional[bool] = True, origcopy: str = "off",
+                         creativity: Optional[int] = None, colormatch: Optional[float] = None,
+                         overlap: Optional[float] = None, seed: Optional[int] = None) -> dict:
     """Flatten PhotoCraft's active image, upscale it (Kandinsky or SeedVR2, 2x/4x) and open the result.
 
     "Consolidate all layers" is the composite export: what the user sees in PhotoCraft — visible
@@ -1465,6 +1468,16 @@ def upscale_active(scale: str = "x2", engine: str = "kandinsky") -> dict:
         eng = "kandinsky"
     if eng not in UPSCALE_ENGINES:
         raise ValueError(f"unknown upscaler {engine!r} — use kandinsky or seedvr2")
+    mode = origcopy
+    if isinstance(mode, bool):
+        mode = "also" if mode else "off"
+    mode = str(mode or "off").strip().lower()
+    if mode in ("1", "true", "on", "yes"):
+        mode = "also"
+    elif mode in ("0", "false", "no", "none"):
+        mode = "off"
+    if mode not in ("off", "also", "only"):
+        raise ValueError(f"unknown original-size copy mode {origcopy!r} — use off, also or only")
     t0 = time.time()
     if not _port_up():
         raise RuntimeError(
@@ -1486,7 +1499,7 @@ def upscale_active(scale: str = "x2", engine: str = "kandinsky") -> dict:
                 f"PhotoCraft's document {doc.get('name')!r} has every layer hidden — turn the "
                 "layers back on and press Upscale again.")
         await _pc_export_copy(session, staged, "Kandinsky Upscale source")
-        return {k: doc.get(k) for k in ("name", "width", "height")}
+        return {k: doc.get(k) for k in ("name", "width", "height", "path")}
 
     def _go():
         return asyncio.run(_pc_bridge(work))
@@ -1516,15 +1529,27 @@ def upscale_active(scale: str = "x2", engine: str = "kandinsky") -> dict:
             raise RuntimeError(f"Clarity Upscaler refused the image: {_rest_error(r)}")
         image_filename = r.json().get("filename")
 
+        # `source_stem` makes the Clarity app use its own save path (_persist_outputs ->
+        # _write_output_image), which applies its artifact-fix finishing pass (halo knock-back
+        # + grain). Without it the app returns saved=[] and the panel would pick up the raw
+        # ComfyUI render straight from outputs[] — visibly rougher and not what the app saves.
         payload = {
             "workflow": eng, "image_filename": image_filename,
-            "output_format": "png", "save_dir": UPSCALE_DIR, "origcopy": False,
+            "output_format": "png", "save_dir": UPSCALE_DIR, "origcopy": mode,
+            "source_stem": os.path.splitext(doc.get("name") or "image")[0],
         }
+        if artifact_fix is not None:
+            payload["artifact_fix"] = bool(artifact_fix)
         if eng == "seedvr2":
             payload["scale"] = 2.0 if key == "x2" else 4.0
-            payload["seed"] = -1
+            payload["seed"] = -1 if seed is None else int(seed)
         else:
-            payload.update({"kscale": key, "creativity": 4, "colormatch": 1.0, "overlap": 0.05})
+            payload.update({
+                "kscale": key,
+                "creativity": 4 if creativity is None else max(0, min(8, int(creativity))),
+                "colormatch": 1.0 if colormatch is None else max(0.0, min(1.0, float(colormatch))),
+                "overlap": 0.05 if overlap is None else max(0.0, min(0.5, float(overlap))),
+            })
         try:
             r = requests.post(f"{UPSCALE_URL}/api/generate", json=payload, timeout=120)
         except requests.RequestException as e:
@@ -1579,8 +1604,38 @@ def upscale_active(scale: str = "x2", engine: str = "kandinsky") -> dict:
         except Exception:  # noqa: BLE001 - different filesystem: copy instead
             shutil.copyfile(produced, dest)
 
+        # "also" leaves Clarity's Lanczos original-size copy (orig_copy) beside its own save;
+        # take it too so the pair stays together and versioned like the upscaled copy.
+        orig_dest = None
+        if mode == "also":
+            orig = status_data.get("orig_copy") or {}
+            orig_src = orig.get("path") or ""
+            if orig_src and os.path.isfile(orig_src):
+                orig_dest, _v = _next_version(
+                    UPSCALE_DIR, os.path.basename(dest)[:-4] + "-original", ".png")
+                try:
+                    shutil.move(orig_src, orig_dest)
+                except Exception:  # noqa: BLE001
+                    shutil.copyfile(orig_src, orig_dest)
+
         with Image.open(dest) as im:
             width, height = im.size
+
+        # The upscaled file is a derived copy of the render the document was made from, so it
+        # inherits that origin: Quick Export (and Finish) pressed on the upscaled document go back
+        # beside the ComfyUI render, not into the upscale folder with a stacked _v1_v2 name.
+        try:
+            origins = _origin_map()
+            doc_path = doc.get("path") or ""
+            src_origin = (origins.get(os.path.abspath(doc_path))
+                          or origins.get(doc_path)
+                          or origins.get(os.path.basename(doc_path))) if doc_path else None
+            if src_origin and os.path.isfile(src_origin):
+                remember_ai_origin(dest, src_origin)
+            if orig_dest:
+                remember_ai_origin(orig_dest, src_origin or doc_path or dest)
+        except Exception as e:  # noqa: BLE001 - metadata only, the picture is already saved
+            log.warning("could not record the upscale's origin: %s", _plain_error(e))
 
         async def open_work(session):
             return await _pc_open_only(session, dest)
@@ -1598,12 +1653,18 @@ def upscale_active(scale: str = "x2", engine: str = "kandinsky") -> dict:
                     f"The upscaled picture is saved at {dest}, but PhotoCraft did not open it — "
                     f"{_plain_error(e)}") from e
 
+        note = ""
+        if mode == "only":
+            note = " — original-size copy only"
+        elif orig_dest:
+            note = f", original-size copy at {orig_dest}"
         return {
             "ok": True, "engine": eng, "scale": key, "source": doc, "path": dest,
+            "original": orig_dest, "origcopy": mode,
             "doc": opened.get("doc"), "size": [width, height],
             "seconds": round(time.time() - t0, 1),
             "message": (f"{UPSCALE_ENGINES[eng]} {UPSCALE_SCALES[key]} upscale of {doc.get('name')} "
-                        f"opened in PhotoCraft as {opened.get('doc')} ({width}×{height})."),
+                        f"opened in PhotoCraft as {opened.get('doc')} ({width}×{height}){note}."),
         }
     finally:
         try:
@@ -2182,13 +2243,42 @@ async def _pc_deliver_matte(session, png: str, doc_name: str, layer_name: str) -
     if target is None or matte is None:
         raise RuntimeError(f"could not locate the documents by name (target={doc_name!r}, "
                            f"matte={matte_doc!r}) in PhotoCraft's document list")
-    await _pc_run(session, "document.activate", {"document": matte}, timeout=60)
-    before = await _pc_doc(session)
-    res = await _pc_run(session, "layer.copyToDocument",
-                        {"document": target, "layer": before.get("activeLayer")}, timeout=180)
-    new_id = json.loads(_text(res)).get("layers", [None])[0]
+    # Remember the target's layer ids before the copy, so the copied layer can be found by
+    # difference when the reply does not name it.
     await _pc_run(session, "document.activate", {"document": target}, timeout=60)
     doc = await _pc_doc(session)
+    prev_ids = {l.get("id") for l in (doc.get("layers") or [])}
+    await _pc_run(session, "document.activate", {"document": matte}, timeout=60)
+    # A large matte PNG (39 MP) answers doc_inspect before it has finished loading, with an empty
+    # activeLayer — copying `null` used to silently target the wrong layer. Wait for a real one.
+    before = {}
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        before = await _pc_doc(session)
+        if before.get("name") == matte_doc and before.get("activeLayer"):
+            break
+        await asyncio.sleep(0.5)
+    if not before.get("activeLayer"):
+        raise RuntimeError(f"the matte document {matte_doc} reported no active layer to copy")
+    # PhotoCraft 0.20.x's signature: destination `document`, `source` = the matte doc's index,
+    # `layers` = which of its layers, `name` = the copy's name (there is no `layer` parameter).
+    res = await _pc_run(session, "layer.copyToDocument",
+                        {"document": target, "source": matte,
+                         "layers": [before.get("activeLayer")], "name": layer_name,
+                         "activate": True}, timeout=300)
+    new_id = None
+    try:
+        layers = json.loads(_text(res)).get("layers") or []
+        new_id = layers[0] if layers else None
+    except (ValueError, AttributeError):
+        new_id = None
+    await _pc_run(session, "document.activate", {"document": target}, timeout=60)
+    doc = await _pc_doc(session)
+    if new_id is None or new_id in prev_ids:
+        added = [l.get("id") for l in (doc.get("layers") or []) if l.get("id") not in prev_ids]
+        new_id = added[0] if added else None
+    if new_id is None:
+        raise RuntimeError(f"PhotoCraft's copyToDocument added no layer to {doc_name!r}")
     await _pc_run(session, "layer.select", {"layer": new_id}, timeout=60)
     await _pc_run(session, "layer.renameLayer", {"layer": new_id, "name": layer_name}, timeout=60)
     # The cut-out only shows if the layer it replaces stops showing: Affinity's "new layer with mask"
@@ -2733,7 +2823,7 @@ def _apply_postprocess_prefs() -> list[str]:
 # The radial mask geometry is the one fitted to the reference PSD against a 960 px wide render and
 # scales with the document width / height.
 # ---------------------------------------------------------------------------------------------
-MACRO_LABEL = "Macro"
+MACRO_LABEL = "Finish"
 MACRO_FILL_NAME = "Layer 2 copy"
 MACRO_COPY_NAME = "Layer 0 copy"
 
@@ -2741,10 +2831,29 @@ MACRO_RECIPE = {
     "fill": "#164F8C",
     "hue_saturation": {"hue": 169, "saturation": -20, "lightness": -42},
     "levels": {"gamma": 9.99},
-    "glow": {"cx": 0.479, "cy": 0.326, "radius": 0.75, "from": "#a0a0a0", "to": "#000000"},
+    # The glow is a LIVE vector mask ellipse on the Levels layer: radius/feather are fractions
+    # of the document width, strength is the layer's opacity. The reference's baked radial
+    # gradient mask (160->0 across 75 %W) is matched by ellipse 0.458 W, feather 0.240 W,
+    # opacity 0.63 — mean abs diff 0.43/255 against the painted version.
+    "glow": {"cx": 0.479, "cy": 0.326, "radius": 0.458, "feather": 0.240, "opacity": 0.63},
     "brightness_contrast": {"brightness": 21, "contrast": 0},
     "curves": ADJUSTMENT_DEFAULTS["curves"],
 }
+
+
+def _macro_ellipse_path(cx: float, cy: float, radius: float) -> dict:
+    """A circular subpath (4 bezier knots, kappa handles) for PhotoCraft's `path` parameter."""
+    k = radius * 0.5522847498
+
+    def knot(ax, ay, ix, iy, ox, oy):
+        return {"anchor": [ax, ay], "in": [ix, iy], "out": [ox, oy], "smooth": True}
+
+    return {"subpaths": [{"closed": True, "op": "combine", "knots": [
+        knot(cx + radius, cy, cx + radius, cy - k, cx + radius, cy + k),
+        knot(cx, cy + radius, cx + k, cy + radius, cx - k, cy + radius),
+        knot(cx - radius, cy, cx - radius, cy + k, cx - radius, cy - k),
+        knot(cx, cy - radius, cx - k, cy - radius, cx + k, cy - radius),
+    ]}], "fillRule": "nonzero", "inverted": False}
 
 
 def _macro_applied(doc: dict) -> bool:
@@ -2856,12 +2965,70 @@ async def _pc_macro_subject_layer(session, base_id: int,
                                   render_path: Optional[str] = None) -> int:
     """Step 5 of the Macro: an untouched copy of the render masked to the subject.
 
+    The subject mask comes from the app's own SAM3.1 segmentation with the phrase "subject" —
+    the same open-vocabulary detector the Cutout tab uses (checkpoint
+    sam3.1_multiplex_fp16.safetensors on ComfyUI) — instead of a Color Range guess or
+    PhotoCraft's Select Subject, both of which mis-masked busy or faded backdrops. The mask is
+    vectorised (potrace) into lasso rings, installed as a live layer mask on a copy of the base
+    layer, and the selection is cleared again. If SAM3 is unreachable the older Color Range /
+    Refine Edge recipe still runs as fallback.
+    """
+    if render_path and os.path.isfile(render_path):
+        try:
+            loop = asyncio.get_running_loop()
+            src = stage_source(render_path)
+            seg = await loop.run_in_executor(None, lambda: segment(src["id"], "subject"))
+            out = await loop.run_in_executor(None, lambda: outline(seg["mask_id"], 1.0))
+            rings = out.get("rings") or []
+            outer = [r for r in rings if not r["hole"]]
+            holes = [r for r in rings if r["hole"]]
+            if not outer:
+                raise RuntimeError("SAM3 returned an empty mask for \"subject\"")
+            doc = await _pc_doc(session)
+            W, H = int(doc.get("width") or 0), int(doc.get("height") or 0)
+            sx = (W / float(src["width"])) if W and src.get("width") else 1.0
+            sy = (H / float(src["height"])) if H and src.get("height") else 1.0
+
+            def pt(ring):
+                return [[round(x * sx, 2), round(y * sy, 2)] for x, y in ring["points"]]
+
+            if doc.get("hasSelection"):
+                await _pc_run(session, "select.deselect", {})
+            await _pc_run_checked(session, "layer.select", {"layer": base_id}, timeout=60)
+            await _pc_run(session, "select.lasso", {"points": pt(outer[0]), "mode": "replace"})
+            for extra in outer[1:]:
+                await _pc_run(session, "select.lasso", {"points": pt(extra), "mode": "add"})
+            for hole in holes:
+                await _pc_run(session, "select.lasso", {"points": pt(hole), "mode": "subtract"})
+            layer = await _pc_new_layer(session, "layer.duplicate",
+                                        {"layer": base_id, "name": MACRO_COPY_NAME})
+            await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": layer}, timeout=60)
+            await _pc_run_checked(session, "layer.layerMask.revealSelection",
+                                  {"layer": layer}, timeout=120)
+            try:
+                await _pc_run(session, "select.deselect", {})
+            except Exception:  # noqa: BLE001 - cosmetic
+                pass
+            log.info("Macro subject mask: SAM3.1 \"subject\" (%s, %s%% of frame, %d ring(s))",
+                     seg.get("backend"), seg.get("coverage"), len(rings))
+            return layer
+        except Exception as e:  # noqa: BLE001 - fall back to the older recipe
+            log.warning("Macro SAM3 subject mask failed, falling back to Color Range: %s",
+                        _plain_error(e))
+            try:
+                await _pc_run(session, "select.deselect", {})
+            except Exception:  # noqa: BLE001
+                pass
+    return await _pc_macro_legacy_subject_layer(session, base_id, render_path)
+
+
+async def _pc_macro_legacy_subject_layer(session, base_id: int,
+                                         render_path: Optional[str] = None) -> int:
+    """Older Macro subject mask: Color Range from two backdrop points, else Select Subject.
+
     The reference document's recipe: Select ▸ Color Range sampled from two background points
     (one near the top, one near the bottom), invert the selection, then reveal it as the layer
-    mask. Color Range follows the backdrop's tonal gradient rather than guessing an outline, so
-    the mask covers the whole figure (sleeves, dress, clutch) and keeps the soft fringe where hair
-    meets the backdrop. The user corrected a few leftover wrong spots with the brush; here a
-    failed Color Range falls back to Select Subject + Refine Edge with hair strokes instead.
+    mask. Kept as the fallback when SAM3 cannot run.
     """
     if render_path and os.path.isfile(render_path):
         try:
@@ -2904,7 +3071,7 @@ async def _pc_macro_refine_subject_layer(session, base_id: int,
     copies are deleted at the end and the final masked layer takes the Macro's name.
     """
     dup = await _pc_new_layer(session, "layer.duplicate",
-                              {"layer": base_id, "name": "Macro subject (working)"})
+                              {"layer": base_id, "name": "Finish subject (working)"})
     await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": dup}, timeout=60)
     await _pc_run_checked(session, "layer.select", {"layer": dup}, timeout=60)
     await _pc_run_checked(session, "select.subject", {}, timeout=240)
@@ -2994,16 +3161,27 @@ async def _pc_apply_macro(session, render_path: Optional[str] = None) -> dict:
     await _pc_new_layer(session, "layer.newAdjustmentLayer.hueSaturation",
                         dict(MACRO_RECIPE["hue_saturation"]))
 
-    # 3. Levels glow, masked by a soft radial gradient centred behind the head/shoulders
+    # 3. Levels glow, isolated by a LIVE vector-mask ellipse centred behind the head/shoulders.
+    #    A vector mask (not a painted gradient) keeps the spot's position, size and softness
+    #    editable in the PSD afterwards: drag the ellipse path, change the mask's Feather, or
+    #    the layer's opacity. The adjustment's own `density` is NOT used — PhotoCraft applies it
+    #    inverted (density 63 raised the mask floor to 94/255).
     levels_id = await _pc_new_layer(session, "layer.newAdjustmentLayer.levels",
                                     dict(MACRO_RECIPE["levels"]))
     glow = MACRO_RECIPE["glow"]
-    cx, cy, rad = round(width * glow["cx"]), round(height * glow["cy"]), round(width * glow["radius"])
-    await _pc_run_checked(session, "paint.gradient", {
-        "layer": levels_id, "target": "mask", "style": "radial",
-        "from": [cx, cy], "to": [cx + rad, cy],
-        "colors": [glow["from"], glow["to"]], "opacity": 100, "mode": "normal",
-    }, timeout=120)
+    cx, cy = width * glow["cx"], height * glow["cy"]
+    rad, feather = width * glow["radius"], width * glow["feather"]
+    if any(l.get("id") == levels_id and l.get("hasMask") for l in ((await _pc_doc(session)).get("layers") or [])):
+        try:
+            await _pc_run_checked(session, "layer.layerMask.delete", {"layer": levels_id}, timeout=60)
+        except Exception as e:  # noqa: BLE001 - a white raster mask under the vector mask is harmless
+            log.warning("Macro: could not drop the Levels raster mask: %s", _plain_error(e))
+    await _pc_run_checked(session, "layer.vectorMask.add",
+                          {"layer": levels_id, "path": _macro_ellipse_path(cx, cy, rad)}, timeout=60)
+    await _pc_run_checked(session, "layer.vectorMask.edit",
+                          {"layer": levels_id, "feather": feather}, timeout=60)
+    await _pc_run_checked(session, "layer.setProps",
+                          {"layer": levels_id, "opacity": glow["opacity"]}, timeout=60)
 
     # 4. overall brightness lift
     await _pc_new_layer(session, "layer.newAdjustmentLayer.brightnessContrast",
@@ -3087,7 +3265,7 @@ def apply_macro(origin_path: Optional[str] = None) -> dict:
     if not _port_up():
         raise RuntimeError(
             "PhotoCraft is not reachable — open its launcher card (PhotoCraft) so it runs drivable, "
-            "then try the Macro again.")
+            "then try Finish again.")
     os.makedirs(PHOTOCRAFT_QUICK_DIR, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     staged = os.path.join(PHOTOCRAFT_QUICK_DIR,
@@ -3121,7 +3299,7 @@ def apply_macro(origin_path: Optional[str] = None) -> dict:
         try:
             doc, info = _go()
         except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"Could not apply the Macro — {_plain_error(e)}") from e
+            raise RuntimeError(f"Could not apply Finish — {_plain_error(e)}") from e
 
     if not os.path.isfile(staged) or os.path.getsize(staged) == 0:
         raise RuntimeError(f"PhotoCraft reported a successful export but wrote nothing to {staged}.")
@@ -3137,9 +3315,9 @@ def apply_macro(origin_path: Optional[str] = None) -> dict:
         raise RuntimeError(f"The export wrote nothing to {dest}.")
     return {"kind": "macro", "doc": doc.get("name"), "psd": dest, "bytes": os.path.getsize(dest),
             "already": bool(info.get("already")), "layers": info.get("layers") or [],
-            "message": (f"Macro was already in {doc.get('name')} — PSD written to {dest}."
+            "message": (f"Finish was already in {doc.get('name')} — PSD written to {dest}."
                         if info.get("already") else
-                        f"Macro applied in {doc.get('name')} — PSD saved to {dest}.")}
+                        f"Finish applied in {doc.get('name')} — PSD saved to {dest}.")}
 
 
 def photocraft_macro(action: str = "apply", enabled: Optional[bool] = None) -> dict:

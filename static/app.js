@@ -54,6 +54,17 @@ const el = {
   upcline: $('#upcline'),
   upscaleseg: [...document.querySelectorAll('#upscaleseg button')],
   upscalemodel: [...document.querySelectorAll('#upscalemodel button')],
+  upscalefix: [...document.querySelectorAll('#upscalefix button')],
+  upscaleorig: [...document.querySelectorAll('#upscaleorig button')],
+  upcreativity: $('#upcreativity'),
+  upcolormatch: $('#upcolormatch'),
+  upoverlap: $('#upoverlap'),
+  upseed: $('#upseed'),
+  upkandinsky: $('#upkandinsky'),
+  upseedvr: $('#upseedvr'),
+  ucrv: $('#ucrv'),
+  ucmv: $('#ucmv'),
+  uovv: $('#uovv'),
 };
 
 const state = {
@@ -70,6 +81,12 @@ const state = {
   busy: false,
   scale: 'x2',      // upscale factor for the Upscale tab (x2 | x4)
   engine: 'kandinsky', // upscale model: kandinsky | seedvr2
+  artifactFix: true,    // Clarity's automatic finishing pass (de-halo + grain)
+  origcopy: 'off',      // Clarity's Original-size Copy: off | also | only
+  creativity: 4,        // Kandinsky 0..8
+  colormatch: 1.0,      // Kandinsky 0..1
+  overlap: 0.05,        // Kandinsky 0..0.5
+  seed: -1,             // SeedVR2 seed (-1 = random)
   upbusy: false,
 };
 
@@ -731,7 +748,9 @@ function setUpBusy(on, label) {
   if (!el.upscalebtn) return;
   el.upscalebtn.disabled = on || state.busy;
   el.upscalebtn.textContent = on ? (label || 'Upscaling…') : 'Upscale';
-  [...el.upscaleseg, ...el.upscalemodel].forEach((b) => { b.disabled = on || state.busy; });
+  [...el.upscaleseg, ...el.upscalemodel, ...(el.upscalefix || []), ...(el.upscaleorig || [])]
+    .forEach((b) => { b.disabled = on || state.busy; });
+  [el.upcreativity, el.upcolormatch, el.upoverlap, el.upseed].forEach((i) => { if (i) i.disabled = on || state.busy; });
 }
 
 async function upscaleNow() {
@@ -743,11 +762,16 @@ async function upscaleNow() {
   setUpBusy(true, `Upscaling ${scaleName}…`);
   status(`<span class="meta">Upscale</span> consolidating the PhotoCraft image and running ${engineName} ${scaleName}…`, 'warn');
   try {
-    const res = await post('/api/upscale', { scale, engine });
+    const body = { scale, engine, artifact_fix: state.artifactFix !== false,
+                   origcopy: state.origcopy || 'off' };
+    if (engine === 'seedvr2') body.seed = Number.isFinite(state.seed) ? state.seed : -1;
+    else { body.creativity = state.creativity; body.colormatch = state.colormatch; body.overlap = state.overlap; }
+    const res = await post('/api/upscale', body);
     const size = Array.isArray(res.size) ? ` (${res.size[0]}×${res.size[1]})` : '';
     const src = res.source && res.source.name ? res.source.name : 'image';
     const secs = res.seconds ? ` in ${res.seconds} s` : '';
-    status(`<span class="meta">Upscale</span> ${engineName} ${scaleName}: ${src} → opened in PhotoCraft as <b>${res.doc}</b>${size}${secs}.`, 'ok');
+    const orig = res.original ? ' <span class="meta">+ original-size copy</span>' : '';
+    status(`<span class="meta">Upscale</span> ${engineName} ${scaleName}: ${src} → opened in PhotoCraft as <b>${res.doc}</b>${size}${secs}.${orig}`, 'ok');
     state.liveDoc = res.doc;
     refreshPc();
   } catch (e) {
@@ -782,8 +806,8 @@ window.addEventListener('message', async (ev) => {
     } else {
       const size = Array.isArray(res.size) && res.size[0] ? ` (${res.size[0]}×${res.size[1]})` : '';
       const macro = res.macro
-        ? (res.macro.psd ? ` Macro PSD: <b>${(res.macro.psd.split('/').pop())}</b>`
-                          : (res.macro.error ? ` Macro failed: ${res.macro.error}` : ''))
+        ? (res.macro.psd ? ` Finish PSD: <b>${(res.macro.psd.split('/').pop())}</b>`
+                          : (res.macro.error ? ` Finish failed: ${res.macro.error}` : ''))
         : '';
       status(`<span class="meta">AI</span> opened in PhotoCraft as <b>${res.doc}</b>${size}.${macro}`, res.macro && res.macro.error ? 'warn' : 'ok');
     }
@@ -914,8 +938,45 @@ el.upscaleseg.forEach((b) => b.addEventListener('click', () => {
 el.upscalemodel.forEach((b) => b.addEventListener('click', () => {
   state.engine = b.dataset.engine === 'seedvr2' ? 'seedvr2' : 'kandinsky';
   el.upscalemodel.forEach((x) => x.classList.toggle('active', x === b));
+  syncUpscaleEngine();
   try { localStorage.setItem('cutout-upscale-engine', state.engine); } catch (e) { /* private mode */ }
 }));
+el.upscalefix.forEach((b) => b.addEventListener('click', () => {
+  state.artifactFix = b.dataset.fix !== 'off';
+  el.upscalefix.forEach((x) => x.classList.toggle('active', x === b));
+  try { localStorage.setItem('cutout-upscale-fix', state.artifactFix ? 'on' : 'off'); } catch (e) { /* private mode */ }
+}));
+el.upscaleorig.forEach((b) => b.addEventListener('click', () => {
+  state.origcopy = ['also', 'only'].includes(b.dataset.orig) ? b.dataset.orig : 'off';
+  el.upscaleorig.forEach((x) => x.classList.toggle('active', x === b));
+  try { localStorage.setItem('cutout-upscale-orig', state.origcopy); } catch (e) { /* private mode */ }
+}));
+function syncUpscaleEngine() {
+  const seedvr = state.engine === 'seedvr2';
+  if (el.upkandinsky) el.upkandinsky.hidden = seedvr;
+  if (el.upseedvr) el.upseedvr.hidden = !seedvr;
+}
+el.upcreativity.addEventListener('input', () => {
+  state.creativity = parseInt(el.upcreativity.value, 10) || 0;
+  el.ucrv.textContent = String(state.creativity);
+  try { localStorage.setItem('cutout-upscale-creativity', state.creativity); } catch (e) { /* private mode */ }
+});
+el.upcolormatch.addEventListener('input', () => {
+  state.colormatch = parseFloat(el.upcolormatch.value);
+  el.ucmv.textContent = state.colormatch.toFixed(2);
+  try { localStorage.setItem('cutout-upscale-colormatch', state.colormatch); } catch (e) { /* private mode */ }
+});
+el.upoverlap.addEventListener('input', () => {
+  state.overlap = parseFloat(el.upoverlap.value);
+  el.uovv.textContent = state.overlap.toFixed(2);
+  try { localStorage.setItem('cutout-upscale-overlap', state.overlap); } catch (e) { /* private mode */ }
+});
+el.upseed.addEventListener('change', () => {
+  const n = parseInt(String(el.upseed.value || '').trim(), 10);
+  state.seed = Number.isFinite(n) ? n : -1;
+  el.upseed.value = state.seed === -1 ? '' : String(state.seed);
+  try { localStorage.setItem('cutout-upscale-seed', state.seed); } catch (e) { /* private mode */ }
+});
 if (el.upscalebtn) el.upscalebtn.addEventListener('click', upscaleNow);
 el.aimode.addEventListener('change', async () => {
   try {
@@ -999,6 +1060,41 @@ if (localStorage.getItem('cutout-upscale-scale') === 'x4') {
 if (localStorage.getItem('cutout-upscale-engine') === 'seedvr2') {
   state.engine = 'seedvr2';
   el.upscalemodel.forEach((b) => b.classList.toggle('active', b.dataset.engine === 'seedvr2'));
+}
+if (localStorage.getItem('cutout-upscale-fix') === 'off') {
+  state.artifactFix = false;
+  el.upscalefix.forEach((b) => b.classList.toggle('active', b.dataset.fix === 'off'));
+}
+{ // Original-size copy, Kandinsky dials and the SeedVR2 seed: remembered like the rest
+  const o = localStorage.getItem('cutout-upscale-orig');
+  if (o === 'also' || o === 'only') {
+    state.origcopy = o;
+    el.upscaleorig.forEach((b) => b.classList.toggle('active', b.dataset.orig === o));
+  }
+  const cr = parseInt(localStorage.getItem('cutout-upscale-creativity') ?? '', 10);
+  if (Number.isFinite(cr)) {
+    state.creativity = Math.max(0, Math.min(8, cr));
+    el.upcreativity.value = String(state.creativity);
+    el.ucrv.textContent = String(state.creativity);
+  }
+  const cm = parseFloat(localStorage.getItem('cutout-upscale-colormatch') ?? '');
+  if (Number.isFinite(cm)) {
+    state.colormatch = Math.max(0, Math.min(1, cm));
+    el.upcolormatch.value = String(state.colormatch);
+    el.ucmv.textContent = state.colormatch.toFixed(2);
+  }
+  const ov = parseFloat(localStorage.getItem('cutout-upscale-overlap') ?? '');
+  if (Number.isFinite(ov)) {
+    state.overlap = Math.max(0, Math.min(0.5, ov));
+    el.upoverlap.value = String(state.overlap);
+    el.uovv.textContent = state.overlap.toFixed(2);
+  }
+  const sd = parseInt(localStorage.getItem('cutout-upscale-seed') ?? '', 10);
+  if (Number.isFinite(sd)) {
+    state.seed = sd;
+    el.upseed.value = sd === -1 ? '' : String(sd);
+  }
+  syncUpscaleEngine();
 }
 const savedTab = localStorage.getItem('cutout-tab');
 switchTab(['generate', 'cutout', 'upscale'].includes(savedTab) ? savedTab : 'generate', false);

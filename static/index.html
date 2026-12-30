@@ -169,6 +169,46 @@
                 <button type="button" data-scale="x4">4×</button>
               </div>
             </div>
+            <div class="field-row" title="Clarity's finishing pass: knocks back halo rims and puts fine grain back into waxy skin and banded gradients">
+              <span class="label">Artifact fix</span>
+              <div class="seg" id="upscalefix">
+                <button type="button" data-fix="on" class="active">On</button>
+                <button type="button" data-fix="off">Off</button>
+              </div>
+            </div>
+            <div class="field-row" title="Original-size copy: off; also save a Lanczos copy at the source picture's own size; or save only that copy">
+              <span class="label">Original</span>
+              <div class="seg" id="upscaleorig">
+                <button type="button" data-orig="off" class="active">Off</button>
+                <button type="button" data-orig="also">Also</button>
+                <button type="button" data-orig="only">Only</button>
+              </div>
+            </div>
+            <details class="adv" id="upadv">
+              <summary>Settings</summary>
+              <div class="adv-body">
+                <div id="upkandinsky">
+                  <div class="field">
+                    <div class="field-row"><span class="label">Creativity</span><span class="value" id="ucrv">4</span></div>
+                    <input type="range" id="upcreativity" min="0" max="8" step="1" value="4">
+                  </div>
+                  <div class="field">
+                    <div class="field-row"><span class="label">Colour match</span><span class="value" id="ucmv">1.00</span></div>
+                    <input type="range" id="upcolormatch" min="0" max="1" step="0.05" value="1">
+                  </div>
+                  <div class="field">
+                    <div class="field-row"><span class="label">Overlap</span><span class="value" id="uovv">0.05</span></div>
+                    <input type="range" id="upoverlap" min="0" max="0.5" step="0.05" value="0.05">
+                  </div>
+                </div>
+                <div id="upseedvr" hidden>
+                  <div class="field">
+                    <span class="label">Seed</span>
+                    <input type="text" id="upseed" placeholder="-1 = random" inputmode="numeric" autocomplete="off">
+                  </div>
+                </div>
+              </div>
+            </details>
             <button class="btn primary" id="upscalebtn">Upscale</button>
             <div class="label pin" id="uphint">Flattens the active PhotoCraft image (all visible layers) and opens the upscaled result as a new document.</div>
           </div>
@@ -191,6 +231,6 @@
     </aside>
   </div>
 </div>
-<script src="/static/app.js?v=35"></script>
+<script src="/static/app.js?v=38"></script>
 </body>
 </html>

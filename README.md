@@ -220,23 +220,27 @@ copy — two Vibrance layers at +30 would double the effect. `deliver_ai_image` 
 `adjustments`. The engine asks over `postMessage` (`photocraft-ai-postprocess`: `add`, `toggle`,
 `state`), and the panel pushes `photocraft-ai-delivered` back so the section's header keeps up.
 
-**Macro** is the third item in that row (`☐ Macro`): the optional layered finish, rebuilt from the
+**Finish** (internally `macro`) is the third item in that row (`☐ Finish`): the optional layered finish, rebuilt from the
 user's hand-made reference document (`testmontage.psd` beside the render it was made from). One
 press adds, bottom to top, on the delivered/render image: a solid `#164F8C` fill layer in Color
 blend, `Hue/Saturation` (hue +169, sat −20, lightness −42 — the blue greys become terracotta),
-`Levels` with gamma 9.99 through a soft radial-gradient layer mask (centre 47.9 % width / 32.6 %
-height, radius 75 % width, `#a0a0a0`→`#000000` — the glow on the backdrop), `Brightness/Contrast`
+`Levels` with gamma 9.99 inside a live vector-mask ellipse centred at 47.9 % width / 32.6 %
+height (radius 45.8 % width, mask feather 24 % width, layer opacity 63 %) — the glow on the
+backdrop — `Brightness/Contrast`
 +21, a duplicate of the render masked to the subject — the reference document's own recipe:
 Select ▸ Color Range sampled at two backdrop points (the flattest outer-margin patch near the top
 and near the bottom), selection inverted, revealed as the layer mask; if Color Range fails the
-+code falls back to Select Subject + Refine Edge with hair-brush strokes — so the person keeps his
-+own colours and the mask covers the whole figure (sleeves, dress, hair wisps), `Vibrance` +30 and
-+the house `Curves`. Every step is a real PhotoCraft layer, so the
+code falls back to Select Subject + Refine Edge with hair-brush strokes — so the person keeps his
+own colours and the mask covers the whole figure (sleeves, dress, hair wisps), `Vibrance` +30 and
+the house `Curves`. The glow is a vector mask rather than a painted gradient so its position,
+size (drag the ellipse path), softness (mask Feather) and strength (layer opacity) stay
+adjustable in the PSD afterwards; the reference's painted radial mask measured 0.43/255 mean abs
+difference against this vector version. Every step is a real PhotoCraft layer, so the
 exported PSD stays editable. The PSD is written beside the render (same stem, `_v1` numbering,
 staged in `_quick-export/` first) — and exported from a temporary duplicate of the document that
 is closed afterwards, because `doc_export` behaves like Save As and used to leave the delivered
-document renamed after the staging file. Ticked, every document-mode delivery gets the Macro
-automatically (`macro: {psd, layers, already}` in the delivery response, `"Macro"` in
+document renamed after the staging file. Ticked, every document-mode delivery gets Finish
+automatically (`macro: {psd, layers, already}` in the delivery response, `"Finish"` in
 `adjustments`); unticked it only stops applying it to new pictures (existing layers stay).
 Verified against the reference: the same eight layers in the same order, composite mean absolute
 difference 2.33/255.
@@ -592,7 +596,7 @@ embedded Generate pane is the same application, at the same density.
 
 ## Backup
 
-**Last backup:** 2026-12-30 12:39 (hourly) · 2026-12-30 10:43 (48 h) · 2026-12-29 08:51 (weekly) · 2026-12-30 12:17 (GitHub)
+**Last backup:** 2026-12-30 17:39 (hourly) · 2026-12-30 10:43 (48 h) · 2026-12-29 08:51 (weekly) · 2026-12-30 12:45 (GitHub)
 
 - Mirrored off-machine hourly to `mjb_server@oldmacmini:/home/mjb_server/backups/python-project-backups/cutout-studio/` — venvs, `.git`, `__pycache__` and logs excluded; full copies land in `python-project-backup-48H/` and `python-project-backup-weekly/` beside it
 - Second copy pulled hourly by oldmacmini's own Backup Sync to `/mnt/storage/python project backups/cutout-studio/`, with its own 48 h and weekly full copies
