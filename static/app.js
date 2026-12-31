@@ -26,11 +26,23 @@ const el = {
   qe: $('#quickexportbtn'),
   pcline: $('#pcline'),
   pinline: $('#pinline'),
+  pcfbtn: $('#pcfbtn'),
   applyas: $('#applyas'),
   hairrefine: $('#hairrefine'),
   hairradius: $('#hairradius'),
   hrv: $('#hrv'),
   hairfield: $('#hairfield'),
+  hairdge: $('#hairdge'),
+  hairlabel: $('#hairlabel'),
+  reflabel: $('#reflabel'),
+  hrlabel: $('#hrlabel'),
+  advinfobtn: $('#advinfoBtn'),
+  advinfobackdrop: $('#advinfoBackdrop'),
+  advinfoclose: $('#advinfoClose'),
+  hairedgefield: $('#hairedgefield'),
+  tightness: $('#tightness'),
+  tgv: $('#tgv'),
+  tightfield: $('#tightfield'),
   refinerow: $('#refinerow'),
   status: $('#status'),
   logdock: $('#logdock'),
@@ -295,6 +307,8 @@ function updatePinUi() {
   el.pinline.textContent = '';   // only the "different document open" warning belongs here
 }
 
+el.pcfbtn?.addEventListener('click', () => pullFromPc());
+
 async function pullFromPc() {
   if (state.busy) return;
   setBusy(true, 'Reading PhotoCraft…');
@@ -352,7 +366,8 @@ async function find() {
     draw();
   }
   if (show) await sendToPc('selection', el.applyas.value === 'matte'
-    ? 'Cutting out — real alpha, about ten seconds…' : undefined);
+    ? (el.hairdge.checked ? 'Cutting out — PixelMatte hair edge, about a minute…'
+                          : 'Cutting out — real alpha, about ten seconds…') : undefined);
 }
 
 function bgPayload() {
@@ -371,6 +386,8 @@ async function makeCutout() {
       mask_id: state.mask.mask_id,
       feather: parseFloat(el.feather.value),
       bg: bgPayload(),
+      hair_edge: el.hairdge.checked && el.applyas.value === 'matte',
+      tightness: parseFloat(el.tightness.value),
     });
     state.cutout = res;
     state.cutoutImg = await loadImage(res.url + '?t=' + Date.now());
@@ -388,7 +405,8 @@ async function sendToPc(mode, busyText) {
   if (!state.mask || state.busy) return;
   const apply = mode === 'selection' ? el.applyas.value : 'selection';
   const busyLabel = busyText || (mode === 'cutout' ? 'Exporting…'
-    : apply === 'matte' ? 'Cutting out — real alpha, about ten seconds…'
+    : apply === 'matte' ? (el.hairdge.checked ? 'Cutting out — PixelMatte hair edge, about a minute…'
+                                              : 'Cutting out — real alpha, about ten seconds…')
     : (apply === 'selection' ? 'Selecting in PhotoCraft…' : 'Applying in PhotoCraft…'));
   setBusy(true, busyLabel);
   try {
@@ -400,8 +418,12 @@ async function sendToPc(mode, busyText) {
       bg: bgPayload(),
       mode,
       apply,
-      refine: el.hairrefine.checked ? 'smart' : 'off',
+      // Refine Edge is a Layer-mask tool: never send it for a plain selection, even if the box
+      // was left ticked from mask mode (PhotoCraft's refineEdge replaces the layer).
+      refine: (el.applyas.value === 'mask' && el.hairrefine.checked) ? 'smart' : 'off',
       refine_radius: parseFloat(el.hairradius.value),
+      hair_edge: el.hairdge.checked && el.applyas.value === 'matte',
+      tightness: parseFloat(el.tightness.value),
     });
     status((res.ok ? '<span class="ok">' : '<span class="bad">') + res.message + '</span>');
     if (res.matte_error) status('Matte failed, fell back to a selection: ' + res.matte_error, 'warn');
@@ -501,7 +523,19 @@ async function quickExport() {
   }
 }
 
+// Polled wrapper: only one status read in flight, so an occluded PhotoCraft (slow answer) cannot
+// pile up requests when a document tab is switched there.
 async function refreshPc() {
+  if (state.pcRefreshing) return;
+  state.pcRefreshing = true;
+  try {
+    return await refreshPcInner();
+  } finally {
+    state.pcRefreshing = false;
+  }
+}
+
+async function refreshPcInner() {
   if (!el.pcline) return;
   const setPcLine = (text, color) => {
     [el.pcline, el.upcline].forEach((n) => {
@@ -526,7 +560,14 @@ async function refreshPc() {
     const sel = d.hasSelection ? ' · has a selection' : '';
     state.liveDoc = d.name;
     setPcLine(`PhotoCraft: ${d.name} · ${d.width}×${d.height}${sel}`);
-    if (state.pin && state.pin.doc !== d.name) {
+    const switched = !!(state.pin && state.pin.doc !== d.name);
+    // The button stays visible in every state: it switches to whatever document tab is active in
+    // PhotoCraft, and is highlighted when that differs from the pinned source.
+    if (el.pcfbtn) {
+      el.pcfbtn.hidden = false;
+      el.pcfbtn.classList.toggle('attn', switched);
+    }
+    if (switched) {
       el.pinline.textContent = `PhotoCraft now shows ${d.name} — press From PhotoCraft to switch`;
       el.pinline.style.color = 'var(--pink)';
     } else if (state.pin) {
@@ -637,16 +678,51 @@ el.threshold.addEventListener('input', () => { el.thv.textContent = parseFloat(e
 el.refine.addEventListener('input', () => { el.rfv.textContent = el.refine.value; });
 el.feather.addEventListener('input', () => { el.ftv.textContent = parseFloat(el.feather.value).toFixed(1) + ' px'; });
 el.hairradius.addEventListener('input', () => { el.hrv.textContent = el.hairradius.value + ' px'; });
-el.hairrefine.addEventListener('change', () => {
-  el.hairfield.style.display = el.hairrefine.checked ? '' : 'none';
-});
+el.hairrefine.addEventListener('change', () => { updateRefineRows(); });
+el.tightness.addEventListener('input', () => { el.tgv.textContent = parseFloat(el.tightness.value).toFixed(1); });
+el.hairdge.addEventListener('change', () => { updateRefineRows(); });
+if (el.advinfobtn && el.advinfobackdrop) {
+  const closeInfo = () => {
+    el.advinfobackdrop.hidden = true;
+    el.advinfobtn.setAttribute('aria-expanded', 'false');
+  };
+  // Inside <summary>, so the click must not bubble: the i opens the notes dialog, not the details row.
+  el.advinfobtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const open = el.advinfobackdrop.hidden;
+    el.advinfobackdrop.hidden = !open;
+    el.advinfobtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) el.advinfobackdrop.querySelector('#advinfoClose')?.focus();
+  });
+  el.advinfobackdrop.addEventListener('click', (e) => {
+    if (e.target === el.advinfobackdrop) closeInfo();
+  });
+  el.advinfoclose?.addEventListener('click', closeInfo);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !el.advinfobackdrop.hidden) closeInfo();
+  });
+}
 
-// Refine Edge is a mask-mode thing: hide the whole group (and its radius) for the other outputs so
-// the narrow column isn't carrying two rows of dead controls.
+// Edge controls stay in the list in every mode so they are findable: a row the current
+// "PhotoCraft gets" mode cannot use is greyed out and its label names the mode that enables it.
 function updateRefineRows() {
-  const isMask = el.applyas.value === 'mask';
-  el.refinerow.style.display = isMask ? '' : 'none';
-  el.hairfield.style.display = isMask && el.hairrefine.checked ? '' : 'none';
+  const mode = el.applyas.value;
+  const isMask = mode === 'mask';
+  const isMatte = mode === 'matte';
+  el.hairdge.disabled = !isMatte;
+  el.tightness.disabled = !isMatte || !el.hairdge.checked;
+  el.hairlabel.textContent = isMatte ? 'Hair edge — PixelMatte (~1 min)'
+    : 'Hair edge — PixelMatte · needs Cut out mode';
+  el.hairedgefield.style.opacity = isMatte ? '' : '0.55';
+  el.hairrefine.disabled = !isMask;
+  // Radius is usable whenever the mode is Layer mask (ticking Refine Edge only turns it on).
+  el.hairradius.disabled = !isMask;
+  el.reflabel.textContent = isMask ? 'PhotoCraft Refine Edge'
+    : 'PhotoCraft Refine Edge · needs Layer mask mode';
+  el.hrlabel.textContent = isMask ? 'Hair radius' : 'Hair radius · needs Layer mask mode';
+  el.refinerow.style.opacity = isMask ? '' : '0.55';
+  el.hairfield.style.opacity = isMask ? '' : '0.55';
 }
 el.applyas.addEventListener('change', updateRefineRows);
 el.bgtype.addEventListener('change', () => {
@@ -677,8 +753,10 @@ window.addEventListener('resize', () => draw());
 let ENGINE_PORT = 7957;
 
 function engineUrl() {
-  // same host the panel was served from, so this works over the tailnet too
-  return `http://${location.hostname}:${ENGINE_PORT}/?theme=photocraft&embed=1`;
+  // same host the panel was served from, so this works over the tailnet too.
+  // The v= stamp makes every panel load fetch the engine's HTML/JS afresh: an engine page that was
+  // already open kept running pre-fix JavaScript and silently dropped checkbox ticks.
+  return `http://${location.hostname}:${ENGINE_PORT}/?theme=photocraft&embed=1&v=${Date.now()}`;
 }
 
 async function engineStatus() {
@@ -1101,4 +1179,6 @@ switchTab(['generate', 'cutout', 'upscale'].includes(savedTab) ? savedTab : 'gen
 engineStatus();
 initState();
 autoPull();
+// Watch for a document-tab switch in PhotoCraft so the banner and From PhotoCraft update on their own.
+setInterval(() => { if (!document.hidden) refreshPc(); }, 3000);
 draw();

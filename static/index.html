@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/styles.css?v=15">
+<link rel="stylesheet" href="/static/styles.css?v=22">
 </head>
 <body class="compact" data-tab="generate">
 <div id="app">
@@ -68,6 +68,8 @@
           <div class="panel-body">
             <div class="label pin" id="srcname">no picture pulled — press Execute Cutout</div>
             <div class="label pin" id="pinline"></div>
+            <button type="button" class="btn ghost" id="pcfbtn"
+                    title="Pull the active document (selected layer) from PhotoCraft — replaces the source">From PhotoCraft</button>
             <div class="label pin pc" id="pcline">PhotoCraft: checking…</div>
             <input type="text" id="phrase" placeholder="hair, face, the dress…" autocomplete="off">
             <div class="chips" id="chips"></div>
@@ -81,9 +83,23 @@
               </select>
             </div>
             <button class="btn primary" id="findbtn">Execute Cutout</button>
+            <!-- Hair edge: matte mode only. PixelMatte at full resolution (~30 s) instead of the
+                 quick matte; Tightness 1..4 pushes the faint low-alpha skirt down (1 = loose). -->
+            <div id="hairedgefield">
+              <div class="field-row">
+                <input type="checkbox" id="hairdge" checked>
+                <span class="label" id="hairlabel" style="text-transform:none">Hair edge — PixelMatte (~1 min)</span>
+              </div>
+              <div class="field" id="tightfield">
+                <div class="field-row"><span class="label">Tightness</span><span class="value" id="tgv">1.8</span></div>
+                <input type="range" id="tightness" min="1" max="4" step="0.1" value="1.8">
+              </div>
+            </div>
 
             <details class="adv">
-              <summary>Advanced</summary>
+              <summary><span>Advanced</span><button type="button" id="advinfoBtn" class="infobtn"
+                       title="What the advanced parameters do" aria-controls="advinfo"
+                       aria-expanded="false">i</button></summary>
               <div class="adv-body">
                 <div class="field">
                   <div class="field-row"><span class="label">Threshold</span><span class="value" id="thv">0.50</span></div>
@@ -99,10 +115,10 @@
                 </div>
                 <div class="field-row" id="refinerow">
                   <input type="checkbox" id="hairrefine">
-                  <span class="label" style="text-transform:none">PhotoCraft Refine Edge (mask mode only)</span>
+                  <span class="label" id="reflabel" style="text-transform:none">PhotoCraft Refine Edge</span>
                 </div>
                 <div class="field" id="hairfield">
-                  <div class="field-row"><span class="label">Hair radius</span><span class="value" id="hrv">6 px</span></div>
+                  <div class="field-row"><span class="label" id="hrlabel">Hair radius</span><span class="value" id="hrv">6 px</span></div>
                   <input type="range" id="hairradius" min="1" max="20" step="1" value="6">
                 </div>
                 <div class="field">
@@ -231,6 +247,60 @@
     </aside>
   </div>
 </div>
-<script src="/static/app.js?v=38"></script>
+<div id="advinfoBackdrop" hidden>
+  <div id="advinfo" role="dialog" aria-modal="true" aria-labelledby="advinfoTitle">
+    <div class="info-top">
+      <span id="advinfoTitle">Cutout parameters</span>
+      <button type="button" id="advinfoClose" class="infoclose" title="Close" aria-label="Close">✕</button>
+    </div>
+              <div class="info-h">Selection</div>
+              <dl class="info-dl">
+                <dt>Threshold</dt>
+                <dd><b>0.10–0.90, default 0.50.</b> SAM3's confidence cut-off. Pixels scoring below it
+                  are left out. Raise it to keep only strong matches; lower it to pull in faint or
+                  partial ones (that can bring background with it).</dd>
+                <dt>Refine</dt>
+                <dd><b>0–4, default 2.</b> Boundary refinement passes SAM3 runs on the mask. Each pass
+                  tidies the edge; more passes are slower and slightly cleaner. This is not the alpha
+                  edge — for hair strands use Hair edge or Refine Edge below.</dd>
+                <dt>Invert</dt>
+                <dd>Keep everything <b>except</b> what the phrase selected.</dd>
+              </dl>
+              <div class="info-h">Edge</div>
+              <dl class="info-dl">
+                <dt>Hair edge — PixelMatte</dt>
+                <dd><b>Matte mode only.</b> Cuts with the PixelMatte PRX-7B matte at full resolution
+                  (tiled refiner, ~1 min) instead of the quick matte. Resolves individual strands;
+                  fringe colour is taken from the solid hair so no pale halo is left. Turn it off for
+                  a fast cut-out on simple edges.</dd>
+                <dt>Tightness</dt>
+                <dd><b>1.0–4.0, default 1.8.</b> The slider maps to a gamma on the low-alpha skirt
+                  (anything under 0.04 is dropped first): 1.0 → 0.5 (loose, keeps the halo and every
+                  wisp), 1.8 → 1.8 (default), 2.5 → 2.94, 4.0 → 5.4 (very tight). Higher thins the
+                  faint defocus veil and tightens the edge; past ~3 the palest strands start to clip.</dd>
+                <dt>Refine Edge</dt>
+                <dd><b>Mask mode only.</b> Runs PhotoCraft's own Refine Edge with smart radius, plus
+                  hair-brush strokes painted along the parts of the outline where the picture has
+                  strand-like detail — this pulls real hairs out of the render.</dd>
+                <dt>Hair radius</dt>
+                <dd><b>1–20 px, default 6.</b> Smart-radius reach of Refine Edge: how far outside the
+                  selection it looks for hair detail. Larger finds longer wisps, slower.</dd>
+                <dt>Feather</dt>
+                <dd><b>0–8 px, default 1.0.</b> Softens the quick cut-out/selection edge with a
+                  Gaussian blur. It does not affect the PixelMatte alpha.</dd>
+              </dl>
+              <div class="info-h">Output</div>
+              <dl class="info-dl">
+                <dt>Background</dt>
+                <dd>Only changes the preview and exported cut-out: <b>Transparent</b> keeps the alpha,
+                  <b>Solid</b> / <b>Gradient</b> flatten it over the two colour swatches. PhotoCraft
+                  always receives the real alpha layer.</dd>
+                <dt>Export files</dt>
+                <dd>Writes the cut-out PNG, the mask PNG, a copy of the source and the selection JSON
+                  into ~/Pictures/cutout-studio/&lt;date&gt;/.</dd>
+              </dl>
+              </div>
+</div>
+<script src="/static/app.js?v=49"></script>
 </body>
 </html>

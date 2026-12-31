@@ -287,6 +287,9 @@ input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent);
 .btn.primary:hover:not(:disabled) { background: var(--accent); color: var(--bg-0); }
 .btn.ghost { background: transparent; }
 .btn-row { display: flex; gap: 7px; }
+#pcfbtn { align-self: flex-start; height: 26px; font-size: 11px; padding: 0 10px; text-transform: none; }
+#pcfbtn[hidden] { display: none; }
+#pcfbtn.attn { border-color: var(--accent); color: var(--accent); }
 .btn-row .btn { flex: 1; }
 
 /* Advanced: the knobs that are not part of typing a phrase and pressing Find. Closed by default so
@@ -302,6 +305,50 @@ details.adv > summary::before { content: '▸'; font-size: 10px; }
 details.adv[open] > summary::before { content: '▾'; }
 details.adv > summary:hover { color: var(--accent); }
 .adv-body { display: flex; flex-direction: column; gap: 8px; padding-top: 9px; }
+/* Edge controls grey out (not disappear) when the chosen output mode cannot use them. */
+input:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* The i button on the Advanced row: opens the parameter notes without folding/changing the row. */
+.infobtn {
+  margin-left: auto; width: 18px; height: 18px; padding: 0; border-radius: 50%;
+  border: 1px solid var(--border); background: var(--bg-card); color: var(--muted);
+  font-family: var(--font-display); font-size: 11px; font-weight: 600; line-height: 1;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  transition: var(--transition);
+}
+.infobtn:hover, .infobtn[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+/* The i notes: a centred dialog over the app, so Edge/Output never sit below the sidebar fold. */
+#advinfoBackdrop {
+  position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, 0.55);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 16px 10px; overflow-y: auto;
+}
+#advinfoBackdrop[hidden] { display: none; }
+#advinfo {
+  width: min(480px, 100%); border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-1); padding: 11px 13px 12px; color: var(--muted);
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.55);
+  font-family: var(--font-display); font-size: 12px; line-height: 1.42;
+}
+.info-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+#advinfoTitle { font-family: var(--font-display); font-size: 12px; font-weight: 600; color: var(--text); }
+.infoclose {
+  width: 22px; height: 22px; padding: 0; border-radius: 50%; border: 1px solid var(--border);
+  background: var(--bg-card); color: var(--muted); font-size: 11px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; transition: var(--transition);
+}
+.infoclose:hover { color: var(--accent); border-color: var(--accent); }
+.info-h {
+  font-family: var(--font-display); font-size: 10px; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--accent); margin: 8px 0 2px;
+}
+.info-h:first-of-type { margin-top: 2px; }
+.info-dl dt { color: var(--text); font-weight: 600; margin-top: 3px; }
+.info-dl dd { margin: 0 0 4px; }
+.info-dl b { color: var(--text); font-weight: 500; }
+.info-dl dt { color: var(--text); font-weight: 600; margin-top: 3px; }
+.info-dl dd { margin: 0 0 4px; }
+.info-dl b { color: var(--text); font-weight: 500; }
 
 /* ---- log dock: newest line always visible, the detailed log folded behind the Log button ---- */
 #logdock { display: flex; flex-direction: column; flex: 0 0 auto; }

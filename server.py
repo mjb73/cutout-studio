@@ -124,6 +124,7 @@ def cutout_outline(image_path: str, phrase: str, simplify: float = 1.0,
 def cutout_from_photocraft(phrase: str, apply: str = "selection", feather: float = 1.0,
                            threshold: float = 0.5, refine: int = 2,
                            hair_refine: str = "off", refine_radius: float = 6.0,
+                           hair_edge: bool = False, tightness: float = 1.8,
                            invert: bool = False) -> str:
     """Segment the picture the user has open in PhotoCraft and show the result there.
 
@@ -141,6 +142,9 @@ def cutout_from_photocraft(phrase: str, apply: str = "selection", feather: float
     hair_refine="smart" runs PhotoCraft's own Refine Edge (smart radius + hair brush strokes
                        along the strand-like parts of the outline) before applying — this is what
                        brings fine hair back, a polygon edge cannot carry wisps.
+    hair_edge=True (matte mode) cuts with the PixelMatte PRX-7B hair matte at full resolution
+                       (tightness 1.0-4.0, default 1.8, thins the low-alpha skirt; fringe colour
+                       comes from the solid hair) instead of the quick matte.
     Returns the document, PhotoCraft's own measured selection area and how far it is from the
     mask, so the two numbers can be compared instead of assumed equal.
     """
@@ -150,7 +154,8 @@ def cutout_from_photocraft(phrase: str, apply: str = "selection", feather: float
         seg = svc.segment(src["id"], phrase, threshold=threshold, refine=refine, invert=invert)
         res = svc.send_to_photocraft(src["id"], seg["mask_id"], phrase=phrase,
                                      mode="selection", feather=feather, apply=apply,
-                                     refine=hair_refine, refine_radius=refine_radius)
+                                     refine=hair_refine, refine_radius=refine_radius,
+                                     hair_edge=hair_edge, tightness=tightness)
         res["pulled_from"] = pulled["doc"]
         res["read_how"] = pulled["how"]
         res["coverage"] = seg["coverage"]
@@ -282,6 +287,8 @@ class CutoutIn(BaseModel):
     mask_id: str
     feather: float = 1.0
     bg: Optional[dict] = None
+    hair_edge: bool = False       # PixelMatte hair matte instead of the binary mask
+    tightness: float = 1.8        # 1..4 -> gamma 0.5..5.4 on the low-alpha skirt (1.8 = unchanged)
 
 
 class OutlineIn(BaseModel):
@@ -299,6 +306,8 @@ class ExportIn(BaseModel):
     apply: str = "selection"   # "selection" | "matte" | "mask" | "layer" — what appears in PhotoCraft
     refine: str = "off"        # "off" | "smart" — PhotoCraft's Refine Edge with hair strokes
     refine_radius: float = 6.0
+    hair_edge: bool = False    # matte mode: PixelMatte hair matte instead of the quick matte
+    tightness: float = 1.8     # 1..4 -> gamma 0.5..5.4 on the low-alpha skirt (1.8 = unchanged)
 
 
 @app.get("/")
@@ -356,7 +365,8 @@ def api_segment(body: SegmentIn) -> JSONResponse:
 @app.post("/api/cutout")
 def api_cutout(body: CutoutIn) -> JSONResponse:
     try:
-        made = svc.make_cutout(body.id, body.mask_id, feather=body.feather, bg=body.bg)
+        made = svc.make_cutout(body.id, body.mask_id, feather=body.feather, bg=body.bg,
+                               hair_edge=body.hair_edge, tightness=body.tightness)
     except (ValueError, FileNotFoundError, KeyError) as e:
         raise HTTPException(400, str(e))
     made.pop("png", None)
@@ -385,7 +395,8 @@ def api_export(body: ExportIn) -> JSONResponse:
         res = svc.send_to_photocraft(body.id, body.mask_id, phrase=body.phrase,
                                      mode=body.mode, feather=body.feather, bg=body.bg,
                                      apply=body.apply, refine=body.refine,
-                                     refine_radius=body.refine_radius)
+                                     refine_radius=body.refine_radius,
+                                     hair_edge=body.hair_edge, tightness=body.tightness)
         return JSONResponse(res)
     except (ValueError, FileNotFoundError, KeyError) as e:
         raise HTTPException(400, str(e))
@@ -497,11 +508,16 @@ def api_upscale(body: UpscaleIn) -> JSONResponse:
         raise HTTPException(500, f"{type(e).__name__}: {e}")
 
 
+class QuickExportIn(BaseModel):
+    """Optional format override (png / jpg / webp); the panel sends nothing and gets WebP."""
+    format: Optional[str] = None
+
+
 @app.post("/api/quick-export")
-def api_quick_export() -> JSONResponse:
+def api_quick_export(body: Optional[QuickExportIn] = None) -> JSONResponse:
     """Export the document PhotoCraft has open back beside the picture it came from, versioned."""
     try:
-        return JSONResponse(svc.quick_export())
+        return JSONResponse(svc.quick_export(body.format if body else None))
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     except Exception as e:  # noqa: BLE001
