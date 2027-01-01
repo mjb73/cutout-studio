@@ -1501,7 +1501,14 @@ def photocraft_doc(timeout: float = 8.0) -> dict:
         st["doc"] = None
         st["empty"] = True
         return st
-    st["doc"] = {k: doc.get(k) for k in ("name", "width", "height", "hasSelection")} if doc else None
+    if doc:
+        st["doc"] = {k: doc.get(k) for k in ("name", "width", "height", "hasSelection")}
+        # The layer list lets the panel offer each layer to the engine as a drag source
+        # (drag a layer into the PhotoCraft AI image area = that layer becomes image 1 or image N).
+        st["doc"]["layers"] = [{k: l.get(k) for k in ("id", "name", "kind", "visible")}
+                               for l in (doc.get("layers") or []) if isinstance(l, dict)]
+    else:
+        st["doc"] = None
     st["pin"] = photocraft_pin()
     return st
 
@@ -1621,6 +1628,76 @@ def photocraft_pull() -> dict:
                "sid": src["id"], "export": dest, "how": got["how"], "at": time.time()}
     return {"source": src, "doc": doc, "how": got["how"], "pin": photocraft_pin(),
             "layers": got.get("layers") or [], "photocraft": photocraft_status()}
+
+
+def photocraft_layer(layer_id: str) -> dict:
+    """Export ONE layer of the PhotoCraft document as a picture for the engine.
+
+    Used when the user drags a layer from the PhotoCraft layer list into the PhotoCraft AI image
+    area: the layer is isolated (others hidden, visibility restored from a snapshot in a finally —
+    the same dance photocraft_refs uses, because the control port has no per-layer export) and the
+    document is exported with doc_export, then staged as a source the panel serves to the engine.
+    """
+    global _pc_pin
+    if not _port_up():
+        raise RuntimeError("PhotoCraft is not reachable — open the picture there first.")
+    os.makedirs(PHOTOCRAFT_PULL_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = os.path.join(PHOTOCRAFT_PULL_DIR, f"from-photocraft-layer-{stamp}.png")
+
+    async def work(session):
+        doc = await _pc_doc(session)
+        if not doc.get("name"):
+            raise RuntimeError("PhotoCraft has no image open — open the picture there first.")
+        layers = doc.get("layers") or []
+        target = None
+        for l in layers:
+            if str(l.get("id")) == str(layer_id) or str(l.get("name") or "") == str(layer_id):
+                target = l
+        if target is None:
+            raise RuntimeError(f"PhotoCraft has no layer called {layer_id!r} in {doc.get('name')!r}.")
+        snap = {l["id"]: bool(l.get("visible")) for l in layers}
+        try:
+            for lid, vis in snap.items():
+                if vis != (lid == target["id"]):
+                    await _pc_run(session, "layer.setProps",
+                                  {"layer": lid, "visible": lid == target["id"]}, timeout=60)
+            res = await asyncio.wait_for(session.call_tool("doc_export", {"path": dest}), timeout=180)
+            txt = _text(res)
+            if not os.path.isfile(dest):
+                raise RuntimeError(f"PhotoCraft would not export the layer — {txt[:160]}")
+        finally:
+            for lid, vis in snap.items():
+                try:
+                    await _pc_run(session, "layer.setProps", {"layer": lid, "visible": vis}, timeout=60)
+                except Exception:  # noqa: BLE001 - best effort, the export is already the answer
+                    pass
+        return {"doc": {k: doc.get(k) for k in ("name", "width", "height", "path")},
+                "layer": {k: target.get(k) for k in ("id", "name", "kind", "visible")}}
+
+    _raise_window()
+    time.sleep(0.6)
+    try:
+        got = asyncio.run(_pc_bridge(work))
+    except Exception as first:  # noqa: BLE001
+        _raise_window()
+        try:
+            got = asyncio.run(_pc_bridge(work))
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"Could not read layer {layer_id!r} out of PhotoCraft — {_plain_error(e)}") from e
+
+    if not os.path.isfile(dest):
+        raise RuntimeError("PhotoCraft reported a successful export but wrote nothing to disk.")
+    with Image.open(dest) as im:
+        ink = np.asarray(im.convert("RGBA").split()[-1])
+    if int((ink > 8).sum()) < 64:
+        raise RuntimeError(f"Layer {got['layer'].get('name')!r} is empty — it is hidden, or fully masked out.")
+    src = stage_source(path=dest)
+    doc = got["doc"]
+    _pc_pin = {"doc": doc["name"], "width": doc["width"], "height": doc["height"],
+               "sid": src["id"], "export": dest,
+               "how": f"exported layer {got['layer'].get('name')!r}", "at": time.time()}
+    return {"source": src, "doc": doc, "layer": got["layer"], "pin": photocraft_pin()}
 
 
 # ---------------------------------------------------------------- Kandinsky upscale (Clarity Upscaler app)

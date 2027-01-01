@@ -617,11 +617,13 @@ async function refreshPcInner() {
     if (!d || !d.name) {
       state.liveDoc = null;
       setPcLine('PhotoCraft: empty document — open a picture there');
+      postLayersToEngine([]);
       return;
     }
     const sel = d.hasSelection ? ' · has a selection' : '';
     state.liveDoc = d.name;
     setPcLine(`PhotoCraft: ${d.name} · ${d.width}×${d.height}${sel}`);
+    postLayersToEngine(d.layers || []);
     const switched = !!(state.pin && state.pin.doc !== d.name);
     // The button stays visible in every state: it switches to whatever document tab is active in
     // PhotoCraft, and is highlighted when that differs from the pinned source.
@@ -1067,6 +1069,66 @@ window.addEventListener('message', async (ev) => {
     } catch (e) { /* the frame is gone */ }
   } catch (e) {
     status(`<span class="meta">AI</span> could not deliver that image: ${e.message}`, 'bad');
+  }
+});
+
+// The layers of the document open in PhotoCraft, offered to the embedded engine as drag sources:
+// the user drags a layer into the image area and it becomes image 1 (or image 2, 3 … when image 1
+// is already set). The panel is the only side that can talk to PhotoCraft's control port, so the
+// engine asks and the panel answers with the layer list and with a single layer exported as PNG.
+let pcLayersSeen = "";
+function postLayersToEngine(layers) {
+  const w = el.genframe && el.genframe.contentWindow;
+  if (!w) return;
+  const list = (layers || []).map(l => ({ id: l.id, name: l.name || '', kind: l.kind || '', visible: !!l.visible }));
+  const key = JSON.stringify(list.map(l => [l.id, l.name, l.kind, l.visible]));
+  if (key === pcLayersSeen) return;
+  pcLayersSeen = key;
+  try { w.postMessage({ type: 'photocraft-ai-layers', layers: list }, engineOrigin()); } catch (e) { /* frame gone */ }
+}
+
+window.addEventListener('message', async (ev) => {
+  const d = ev.data;
+  if (!d || !fromEngine(ev)) return;
+  if (d.type === 'photocraft-ai-want-layers') {
+    try {
+      const s = await (await fetch('/api/photocraft/doc', { signal: AbortSignal.timeout(15000) })).json();
+      const layers = (s.doc && s.doc.layers) || [];
+      postLayersToEngine(layers);
+      try { ev.source.postMessage({ type: 'photocraft-ai-layers', id: d.id, layers }, ev.origin); } catch (e) { /* gone */ }
+    } catch (e) {
+      try { ev.source.postMessage({ type: 'photocraft-ai-layers', id: d.id, layers: [] }, ev.origin); } catch (_) { /* gone */ }
+    }
+    return;
+  }
+  if (d.type === 'photocraft-ai-want-layer') {
+    const reply = (payload, transfer) => {
+      try { ev.source.postMessage({ type: 'photocraft-ai-layer', id: d.id, ...payload }, ev.origin, transfer || []); }
+      catch (e) { /* the engine window went away */ }
+    };
+    status(`<span class="meta">AI</span> exporting layer “${d.name || d.layer}” from PhotoCraft…`, 'warn');
+    try {
+      const r = await fetch('/api/photocraft/layer', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ layer: String(d.layer) }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res.detail || res.message || ('HTTP ' + r.status));
+      const src = res.source || {};
+      if (!src.id) throw new Error('PhotoCraft gave nothing back');
+      const got = await fetch(`/files/sources/${src.id}.png?t=${Date.now()}`);
+      if (!got.ok) throw new Error('the exported layer could not be read back');
+      const buf = await got.arrayBuffer();
+      const lname = (res.layer && res.layer.name) || d.name || 'layer';
+      const docName = (res.doc || {}).name || '';
+      reply({ buffer: buf, mime: 'image/png', name: `${lname}.png`, width: src.width, height: src.height,
+              doc: docName, layer: res.layer || null }, [buf]);
+      state.liveDoc = docName || state.liveDoc;
+      status(`<span class="meta">AI</span> layer <b>${lname}</b> from ${docName || 'PhotoCraft'} handed to the engine.`, 'ok');
+    } catch (e) {
+      reply({ error: e.message });
+      status(`<span class="meta">AI</span> could not export that layer: ${e.message}`, 'bad');
+    }
   }
 });
 

@@ -466,6 +466,22 @@ def api_pc_refs() -> JSONResponse:
         raise HTTPException(500, f"{type(e).__name__}: {e}")
 
 
+class LayerIn(BaseModel):
+    """Which layer of the open document to export as a picture for the engine."""
+    layer: str = ""
+
+
+@app.post("/api/photocraft/layer")
+def api_pc_layer(body: LayerIn) -> JSONResponse:
+    """Export one layer of the open PhotoCraft document (a layer dragged into the AI image area)."""
+    try:
+        return JSONResponse(svc.photocraft_layer(body.layer))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"{type(e).__name__}: {e}")
+
+
 class AdjustmentIn(BaseModel):
     """Post-processing: which item, and whether to add or switch it (no other parameters)."""
     action: str = "add"            # add | enable | disable | toggle | pref | state
