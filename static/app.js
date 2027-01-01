@@ -1072,6 +1072,82 @@ window.addEventListener('message', async (ev) => {
   }
 });
 
+// Diagnostic drag log for the panel page (the window around the engine frame).
+window.__dragLog = window.__dragLog || [];
+["dragenter", "dragover", "drop"].forEach((name) => {
+  window.addEventListener(name, (e) => {
+    const dt = e.dataTransfer;
+    try {
+      window.__dragLog.push({ t: name, types: Array.from((dt && dt.types) || []),
+        target: (e.target && (e.target.id || e.target.tagName)) || "", ts: Date.now() });
+      if (window.__dragLog.length > 300) window.__dragLog.shift();
+    } catch (err) { /* logging only */ }
+  }, true);
+});
+
+// A layer dragged from PhotoCraft anywhere onto the panel (the tab strip, the header, the area
+// round the engine frame) is taken here too: the engine frame only receives drops inside its own
+// box, and the drop must not die on the panel chrome around it.
+function overEngineFrame(e) {
+  const f = el.genframe;
+  if (!f) return false;
+  const r = f.getBoundingClientRect();
+  return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+}
+function panelDragAccepted(e) {
+  if (!state.liveDoc || overEngineFrame(e)) return false;   // the engine handles its own drops
+  const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
+  return types.length > 0 || e.dataTransfer;
+}
+window.addEventListener("dragover", (e) => {
+  if (!panelDragAccepted(e)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+window.addEventListener("drop", async (e) => {
+  if (!panelDragAccepted(e)) return;   // the engine's own drop handler takes drops over its frame
+  e.preventDefault();
+  let layer = { id: '@active', name: 'active layer' };
+  try {
+    const raw = e.dataTransfer.getData('application/x-photocraft-layer');
+    if (raw) layer = JSON.parse(raw);
+    else {
+      const txt = (e.dataTransfer.getData('text/plain') || '').trim();
+      if (txt && !txt.startsWith('photocraft-layer:')) layer = { id: txt, name: txt };
+      else if (txt.startsWith('photocraft-layer:')) {
+        const nm = txt.slice('photocraft-layer:'.length);
+        layer = { id: nm, name: nm };
+      }
+    }
+  } catch (err) { /* fall through to the active layer */ }
+  await handLayerToEngine(layer);
+});
+
+async function handLayerToEngine(layer) {
+  const w = el.genframe && el.genframe.contentWindow;
+  if (!w) return;
+  status(`<span class="meta">AI</span> exporting layer “${layer.name || layer.id}” from PhotoCraft…`, 'warn');
+  try {
+    const r = await fetch('/api/photocraft/layer', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ layer: String(layer.id || '@active') }),
+    });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(res.detail || res.message || ('HTTP ' + r.status));
+    const src = res.source || {};
+    if (!src.id) throw new Error('PhotoCraft gave nothing back');
+    const got = await fetch(`/files/sources/${src.id}.png?t=${Date.now()}`);
+    if (!got.ok) throw new Error('the exported layer could not be read back');
+    const buf = await got.arrayBuffer();
+    w.postMessage({ type: 'photocraft-ai-layer-push', buffer: buf, mime: 'image/png',
+      name: `${(res.layer && res.layer.name) || 'layer'}.png`, doc: (res.doc || {}).name || '',
+      width: src.width, height: src.height }, engineOrigin(), [buf]);
+    status(`<span class="meta">AI</span> layer <b>${(res.layer && res.layer.name) || layer.name}</b> from ${(res.doc || {}).name || 'PhotoCraft'} dropped on the panel → engine.`, 'ok');
+  } catch (err) {
+    status(`<span class="meta">AI</span> could not export that layer: ${err.message}`, 'bad');
+  }
+}
+
 // The layers of the document open in PhotoCraft, offered to the embedded engine as drag sources:
 // the user drags a layer into the image area and it becomes image 1 (or image 2, 3 … when image 1
 // is already set). The panel is the only side that can talk to PhotoCraft's control port, so the
