@@ -1505,8 +1505,10 @@ def photocraft_doc(timeout: float = 8.0) -> dict:
         st["doc"] = {k: doc.get(k) for k in ("name", "width", "height", "hasSelection")}
         # The layer list lets the panel offer each layer to the engine as a drag source
         # (drag a layer into the PhotoCraft AI image area = that layer becomes image 1 or image N).
+        # Top of the stack first, and only the top 3: a document with dozens of layers should not
+        # bury the form under a wall of chips.
         st["doc"]["layers"] = [{k: l.get(k) for k in ("id", "name", "kind", "visible")}
-                               for l in (doc.get("layers") or []) if isinstance(l, dict)]
+                               for l in (doc.get("layers") or []) if isinstance(l, dict)][:3]
     else:
         st["doc"] = None
     st["pin"] = photocraft_pin()
