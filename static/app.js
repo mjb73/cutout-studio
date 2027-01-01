@@ -1074,15 +1074,35 @@ window.addEventListener('message', async (ev) => {
 
 // Diagnostic drag log for the panel page (the window around the engine frame).
 window.__dragLog = window.__dragLog || [];
+const postDiag = (source, ev, types, target, detail) => {
+  try {
+    fetch('/api/diag/drag', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source, ev, types, target, detail: detail || '' }) }).catch(() => {});
+  } catch (e) { /* logging only */ }
+};
+let lastPanelDiag = 0;
 ["dragenter", "dragover", "drop"].forEach((name) => {
   window.addEventListener(name, (e) => {
     const dt = e.dataTransfer;
     try {
-      window.__dragLog.push({ t: name, types: Array.from((dt && dt.types) || []),
-        target: (e.target && (e.target.id || e.target.tagName)) || "", ts: Date.now() });
+      const types = Array.from((dt && dt.types) || []);
+      const target = (e.target && (e.target.id || e.target.tagName)) || "";
+      window.__dragLog.push({ t: name, types, target, ts: Date.now() });
       if (window.__dragLog.length > 300) window.__dragLog.shift();
+      const now = Date.now();
+      if (name !== 'dragover' || now - lastPanelDiag > 500) {
+        lastPanelDiag = now;
+        postDiag('panel', name, types, target, JSON.stringify({ x: e.clientX, y: e.clientY }));
+      }
     } catch (err) { /* logging only */ }
   }, true);
+});
+// The engine frame cannot reach the panel's server directly on another origin: it sends its drag
+// events up to this page, which writes them to the same log.
+window.addEventListener('message', (ev) => {
+  const d = ev.data;
+  if (!d || d.type !== 'photocraft-ai-dragdiag' || !fromEngine(ev)) return;
+  postDiag('engine', d.ev || '', d.types || [], d.target || '', d.detail || '');
 });
 
 // A layer dragged from PhotoCraft anywhere onto the panel (the tab strip, the header, the area

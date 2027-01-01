@@ -10,6 +10,7 @@ has exactly one implementation.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -546,6 +547,27 @@ def api_quick_export(body: Optional[QuickExportIn] = None) -> JSONResponse:
         raise HTTPException(409, str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"{type(e).__name__}: {e}")
+
+
+class DragDiagIn(BaseModel):
+    """A drag event seen by the panel or the engine frame — written to a file for diagnosis."""
+    source: str = ""
+    ev: str = ""
+    types: list = []
+    target: str = ""
+    detail: str = ""
+
+
+@app.post("/api/diag/drag")
+def api_diag_drag(body: DragDiagIn) -> JSONResponse:
+    try:
+        with open("/tmp/cutout-drag.log", "a") as fh:
+            fh.write(json.dumps({"t": time.strftime("%H:%M:%S"), "src": body.source, "ev": body.ev,
+                                 "types": body.types, "target": body.target,
+                                 "detail": body.detail}) + "\n")
+    except Exception:  # noqa: BLE001 - diagnosis must never break the page
+        pass
+    return JSONResponse({"ok": True})
 
 
 @app.get("/api/health")
