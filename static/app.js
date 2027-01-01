@@ -22,6 +22,7 @@ const el = {
   bgtwo: $('#bgtwo'),
   pcfile: $('#pcfile'),
   previewbtn: $('#previewbtn'),
+  settingsbtn: $('#settingsbtn'),
   clearbtn: $('#clearbtn'),
   qe: $('#quickexportbtn'),
   pcline: $('#pcline'),
@@ -87,6 +88,8 @@ const state = {
   cutout: null,     // {url,width,height}
   cutoutImg: null,
   pin: null,        // the PhotoCraft document the source was pulled from
+  logOpen: true,    // the log pane's folded state (remembered separately)
+  logExplicit: false, // true once the user pressed Log this session
   liveDoc: null,    // the document PhotoCraft is showing right now
   view: 'original',
   zoom: 'fit',
@@ -106,8 +109,8 @@ const state = {
 
 /* localStorage can throw (storage disabled / opaque origin): never let a preference read abort boot. */
 const safeStore = {
-  get(k) { try { return safeStore.get(k); } catch (e) { return null; } },
-  set(k, v) { safeStore.set(k, v) },
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } },
   remove(k) { try { localStorage.removeItem(k); } catch (e) { /* private mode */ } },
 };
 
@@ -157,21 +160,31 @@ function status(html, cls) {
     el.loglast.innerHTML = html;
   }
   if (el.btnlog) el.btnlog.classList.toggle('flagged', cls === 'bad');
+  syncLogDock();
 }
 
 const LOG_KEY = 'cutout-log-open';
 
+/* The bar is always there (it carries the newest line), and the Log button is always visible so
+   the history is findable. The scrolling pane under it stays out of the way while the log holds
+   only the initial "Ready." — a fresh session is one line, not the same line twice. */
+function syncLogDock() {
+  const has = el.status.children.length > 1;
+  el.status.hidden = !state.logOpen || (!has && !state.logExplicit);
+}
+
 /* One owner for the folded state: the attribute, aria-pressed, the title and the saved choice. */
 function setLogOpen(open, remember) {
-  el.status.hidden = !open;
+  state.logOpen = !!open;
+  syncLogDock();
   if (el.btnlog) {
-    el.btnlog.setAttribute('aria-pressed', open ? 'true' : 'false');
-    el.btnlog.classList.toggle('on', open);
-    el.btnlog.title = open ? 'The generation log is showing — click to hide it'
+    el.btnlog.setAttribute('aria-pressed', state.logOpen ? 'true' : 'false');
+    el.btnlog.classList.toggle('on', state.logOpen);
+    el.btnlog.title = state.logOpen ? 'The generation log is showing — click to hide it'
                            : 'The generation log is hidden — click to show it';
   }
   if (remember) {
-    safeStore.set(LOG_KEY, open ? '1' : '0')
+    safeStore.set(LOG_KEY, state.logOpen ? '1' : '0')
   }
 }
 
@@ -544,6 +557,7 @@ async function clearAll() {
   document.querySelectorAll('#viewseg button').forEach((b) => b.classList.toggle('active', b.dataset.view === 'original'));
   document.querySelectorAll('#zoomseg button').forEach((b) => b.classList.toggle('active', b.dataset.zoom === 'fit'));
   el.status.innerHTML = '';
+  state.logExplicit = false;
   status('Ready.', '');
   setBusy(false);
   refreshPc();
@@ -734,7 +748,10 @@ el.clearbtn.addEventListener('click', clearAll);
 if (el.qe) el.qe.addEventListener('click', quickExport);
 
 if (el.btnlog) {
-  el.btnlog.addEventListener('click', () => setLogOpen(el.status.hidden, true));
+  el.btnlog.addEventListener('click', () => {
+    state.logExplicit = true;
+    setLogOpen(el.status.hidden, true);
+  });
   let savedLog = null;
   try { savedLog = safeStore.get(LOG_KEY); } catch (e) { /* private mode */ }
   // absent key = never touched = folded; present = the user's own decision
@@ -840,6 +857,14 @@ function engineUrl() {
   return `http://${location.hostname}:${ENGINE_PORT}/?theme=photocraft&embed=1&v=${Date.now()}${tok}`;
 }
 
+/* The engine state line sits in the destination row, so the running message (the normal case) is
+   kept out of the way — it shows only while the engine is not usable. */
+function setGenline(text, ok) {
+  if (!el.genline) return;
+  el.genline.textContent = text;
+  el.genline.hidden = !!ok;
+}
+
 async function engineStatus() {
   try {
     const r = await fetch('/api/ai/status');
@@ -852,31 +877,31 @@ async function engineStatus() {
       if (changed && el.genframe && el.genframe.src && !el.genframe.src.includes("token=")) el.genframe.src = engineUrl();
     }
     if (st.mode && ['document', 'layer'].includes(st.mode)) el.aimode.value = st.mode;
-    el.genline.textContent = st.up
+    setGenline(st.up
       ? 'engine: running on ' + st.port + ' — finished images open in PhotoCraft'
-      : 'engine: not running — opening the Generate tab starts it';
+      : 'engine: not running — opening the Generate tab starts it', !!st.up);
     return st;
   } catch (e) {
-    el.genline.textContent = 'engine: this panel cannot reach its own server';
+    setGenline('engine: this panel cannot reach its own server', false);
     return { up: false };
   }
 }
 
 async function startEngine() {
-  el.genline.textContent = 'engine: starting…';
+  setGenline('engine: starting…', false);
   try {
     const r = await fetch('/api/ai/start', { method: 'POST' });
     const st = await r.json().catch(() => ({}));
     if (!r.ok) {
-      el.genline.textContent = 'engine: did not start — ' + (st.detail || ('HTTP ' + r.status));
+      setGenline('engine: did not start — ' + (st.detail || ('HTTP ' + r.status)), false);
       return false;
     }
-    el.genline.textContent = st.up
+    setGenline(st.up
       ? 'engine: ' + (st.started ? 'started' : 'already running') + ' — finished images open in PhotoCraft'
-      : 'engine: did not start';
+      : 'engine: did not start', !!st.up);
     return st.up;
   } catch (e) {
-    el.genline.textContent = 'engine: ' + e.message;
+    setGenline('engine: ' + e.message, false);
     return false;
   }
 }
@@ -906,7 +931,53 @@ function switchTab(name, remember = true) {
   else if (tab === 'upscale') { refreshPc(); draw(); }
   else draw();
   if (el.upscalebtn) el.upscalebtn.disabled = state.upbusy || state.busy;
+  // leaving Generate folds the engine's settings sheet, so coming back lands on the prompt
+  if (tab !== 'generate' && el.genframe && el.genframe.dataset.loaded === '1') {
+    postEngineSettings('close');
+  }
 }
+
+// ---- Engine settings sheet (the gear in the topbar) -------------------------------------------
+// The engine's own Defaults and Models tabs are hidden inside the panel; the gear asks the engine
+// (different origin, so postMessage) to open them as a sheet over its column. Pressed before the
+// frame has loaded, the open is sent on the frame's load event instead.
+let pendingSettings = false;
+function postEngineSettings(action) {
+  const w = el.genframe && el.genframe.contentWindow;
+  if (!w || !el.genframe.src) return false;
+  try { w.postMessage({ type: 'photocraft-ai-settings', action }, engineOrigin()); return true; }
+  catch (e) { return false; }
+}
+if (el.settingsbtn) {
+  el.settingsbtn.addEventListener('click', async () => {
+    if (document.body.dataset.tab !== 'generate') switchTab('generate');
+    pendingSettings = true;
+    await loadEngineFrame();
+    if (el.genframe && el.genframe.dataset.loaded === '1') {
+      pendingSettings = false;
+      postEngineSettings('open');
+    }
+  });
+}
+if (el.genframe) {
+  el.genframe.addEventListener('load', () => {
+    el.genframe.dataset.loaded = '1';
+    if (pendingSettings) { pendingSettings = false; postEngineSettings('open'); }
+  });
+}
+// The engine's Post-processing section reports into this log instead of a toast over the panel.
+window.addEventListener('message', (ev) => {
+  const d = ev.data;
+  if (!d || d.type !== 'photocraft-ai-log' || !fromEngine(ev) || !d.text) return;
+  status(`<span class="meta">POST</span> ${d.text}`, d.cls === 'bad' ? 'bad' : 'ok');
+});
+
+// The engine says when its settings sheet is up, so the panel can fold its bottom bar under it.
+window.addEventListener('message', (ev) => {
+  const d = ev.data;
+  if (!d || d.type !== 'photocraft-ai-settings-state' || !fromEngine(ev)) return;
+  document.body.classList.toggle('settings-open', !!d.open);
+});
 
 /* ---- AI upscale (Clarity Upscaler app: Kandinsky ImageSR or SeedVR2) ------------------------
  * One press: the server exports what PhotoCraft has open as a flattened composite (every visible
@@ -1277,7 +1348,17 @@ document.addEventListener("drop", ev => {
   document.body.classList.remove("pose-drop");
   document.body.classList.remove("image-drop");
   const file = droppedImageFile(ev.dataTransfer);
-  if (file) { ev.preventDefault(); openDroppedImage(file); return; }
+  if (file) {
+    ev.preventDefault();
+    // On the Generate tab the picture belongs to the engine (it switches to I2I and uploads it
+    // as Image 1); forward it when the drop lands on the panel's own chrome outside the iframe.
+    const w = el.genframe && el.genframe.contentWindow;
+    if (document.body.dataset.tab === 'generate' && w && el.genframe.src) {
+      try { w.postMessage({ type: 'photocraft-ai-image-file', file }, engineOrigin()); return; }
+      catch (e) {}
+    }
+    openDroppedImage(file); return;
+  }
   dropPose(ev);
 });
 

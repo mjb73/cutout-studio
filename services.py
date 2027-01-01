@@ -1243,6 +1243,12 @@ def _plain_error(e: BaseException) -> str:
         leaf = leaf.exceptions[0]
     detail = f"{type(leaf).__name__}: {leaf}"[:200]
     if isinstance(e, BaseExceptionGroup):
+        # The stdio client wraps *any* error the work raised in a TaskGroup, so a plain refusal
+        # ("no document open") arrives grouped too — report that sentence rather than blaming
+        # the control server.
+        msg = str(leaf).strip()
+        if isinstance(leaf, (RuntimeError, ValueError)) and msg:
+            return msg[:200]
         return ("PhotoCraft's control server stopped answering (its window was closed or the app "
                 f"restarted mid-command) — first error {detail}")
     return f"{type(e).__name__}: {e}"[:200]
@@ -3035,7 +3041,10 @@ def photocraft_adjustment_state() -> dict:
                            "visible": any(bool(l.get("visible")) for l in layers),
                            "layer": layers[0].get("name") if layers else None}
         return {"doc": doc.get("name"), "kinds": kinds}
-    out = asyncio.run(_pc_bridge(work))
+    try:
+        out = asyncio.run(_pc_bridge(work))
+    except BaseExceptionGroup as e:
+        raise RuntimeError(_plain_error(e)) from e
     out["prefs"] = postprocess_prefs()
     return out
 
@@ -3175,26 +3184,44 @@ def photocraft_adjustment(action: str = "add", kind: str = "",
         raise RuntimeError(f"Unknown action {action!r} — use add, enable, disable, toggle, pref or state.")
 
     async def work(session):
+        doc = await _pc_doc(session)
+        has_doc = bool(doc.get("name"))
+        label = ADJUSTMENT_LABELS[kind]
         if action == "add":
+            if not has_doc:
+                # The button acts on what is open; with nothing open the standing choice (the box)
+                # is where the request goes, so say that instead of failing.
+                return {"doc": None, "kind": kind, "action": "add", "no_doc": True,
+                        "message": f"Nothing is open in PhotoCraft — tick {label} to add it to the "
+                                   f"next picture."}
             return await _pc_adjust_add(session, kind)
         if action in ("enable", "disable"):
             want = action == "enable"
-            if want:
-                doc = await _pc_doc(session)
-                if not _adjustment_layers(doc, kind):
-                    return await _pc_adjust_add(session, kind)
+            if not has_doc:
+                return {"doc": None, "kind": kind, "action": action, "no_doc": True,
+                        "message": f"Nothing is open in PhotoCraft — no {label} layer to switch."}
+            if want and not _adjustment_layers(doc, kind):
+                return await _pc_adjust_add(session, kind)
             return await _pc_adjust_visible(session, kind, want)
-        # toggle: the checkbox is both a standing choice and a switch for what is open now.
+        # toggle: the checkbox is both a standing choice and a switch for what is open now. With
+        # no document open the choice is still remembered for the next picture — not an error.
         want = bool(enabled)
         prefs = set_postprocess_pref(kind, want)
-        if want:
-            doc = await _pc_doc(session)
-            if not _adjustment_layers(doc, kind):
-                info = await _pc_adjust_add(session, kind)
-                info["prefs"] = prefs
-                return info
+        if not has_doc:
+            return {"doc": None, "kind": kind, "action": "toggle", "prefs": prefs, "no_doc": True,
+                    "message": f"{label} {'will be added to' if want else 'will not be added to'} "
+                               f"the next picture."}
+        if want and not _adjustment_layers(doc, kind):
+            info = await _pc_adjust_add(session, kind)
+            info["prefs"] = prefs
+            return info
         info = await _pc_adjust_visible(session, kind, want)
         info["prefs"] = prefs
         return info
 
-    return asyncio.run(_pc_bridge(work))
+    try:
+        return asyncio.run(_pc_bridge(work))
+    except BaseExceptionGroup as e:
+        # The MCP client wraps the real fault in a TaskGroup; hand the caller a readable sentence
+        # instead of "ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception)".
+        raise RuntimeError(_plain_error(e)) from e

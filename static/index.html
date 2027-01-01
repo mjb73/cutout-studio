@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/styles.css?v=24">
+<link rel="stylesheet" href="/static/styles.css?v=27">
 </head>
 <body class="compact" data-tab="generate">
 <div id="app">
@@ -19,8 +19,9 @@
          and a close control; in a browser tab both stay hidden. -->
     <span class="wintitle" id="winname">PhotoCraft AI</span>
     <div class="topbar-actions">
+      <button class="tbtn" id="settingsbtn" title="Settings — engine defaults and models" aria-label="Settings">⚙</button>
       <button class="tbtn" id="previewbtn" title="Show the image preview">Preview</button>
-      <button class="tbtn" id="clearbtn" title="Forget the image, the mask and the PhotoCraft link">Clear</button>
+      <button class="tbtn" id="clearbtn" title="Clear — forget the image, the mask and the PhotoCraft link" aria-label="Clear">↺</button>
       <!-- One press, no questions: what PhotoCraft has open goes back beside the picture it came
            from with the next version number on the end. -->
       <button class="tbtn primary" id="quickexportbtn"
@@ -154,7 +155,7 @@
         <!-- Under the engine, where the Generate button is: what happens to what it makes. -->
         <div class="genbar">
           <div class="field">
-            <span class="label">Generated images go to</span>
+            <span class="label" title="Generated images go to">Send to</span>
             <select id="aimode">
               <option value="document" selected>PhotoCraft — as a new document</option>
               <option value="layer">PhotoCraft — as a new layer</option>
@@ -301,6 +302,6 @@
               </dl>
               </div>
 </div>
-<script src="/static/app.js?v=52"></script>
+<script src="/static/app.js?v=59"></script>
 </body>
 </html>

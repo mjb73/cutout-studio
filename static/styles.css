@@ -397,6 +397,14 @@ input:disabled { opacity: 0.5; cursor: not-allowed; }
 #status .meta { color: var(--text); }
 #status .warn { color: var(--accent-hover); }
 
+/* The bottom dock is as thin as it can be: the bar is 24 px, and the log pane only exists once
+   there is real history (syncLogDock hides it and the Log button while it holds only "Ready."). */
+body.compact #app > #logdock #logbar { height: 24px; padding: 0 10px; }
+body.compact #app > #logdock .logbtn { height: 17px; padding: 0 7px; font-size: 10px; }
+body.compact #app > #logdock .logbtn[hidden] { display: none; }
+body.compact #app > #logdock #status { padding: 6px 10px; gap: 1px; }
+body.compact #app > #logdock #status .line { line-height: 1.45; }
+
 
 /* ============================================================================================
    PhotoCraft theme — sampled from the editor itself, not guessed. Measured on a live capture:
@@ -582,10 +590,17 @@ body.image-drop::after {
 #tab-cutout, #tab-generate, #tab-upscale { display: flex; flex-direction: column; gap: 0; }
 #tab-generate[hidden], #tab-cutout[hidden], #tab-upscale[hidden] { display: none; }
 #tab-generate { flex: 1 1 auto; min-height: 0; }
+/* One row: "Send to" + the dropdown. The engine's state line only appears when the engine is not
+   usable (see setGenline) — "running on 7957" is the normal case and is not worth a row. */
 .genbar {
-  flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px;
-  padding: 8px 10px; background: var(--bg-card); border-bottom: 1px solid var(--border);
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  padding: 5px 10px; background: var(--bg-card); border-bottom: 1px solid var(--border);
 }
+.genbar .field { flex: 1 1 auto; min-width: 0; flex-direction: row; align-items: center; gap: 6px; }
+.genbar .field .label { flex: 0 0 auto; white-space: nowrap; }
+.genbar select { flex: 1 1 auto; min-width: 0; }
+.genbar #genline { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.genbar #genline[hidden] { display: none; }
 #genframe-wrap {
   flex: 1 1 auto; display: flex; border: 0;
   background: var(--bg-0); overflow: hidden; min-height: 55vh;
@@ -614,3 +629,9 @@ body[data-tab="generate"] #side { width: 100%; border-left: 0; }
 /* 1:1 zoom: the canvas keeps its natural size and the stage scrolls instead of clipping. */
 #stage.actual { overflow: auto; align-items: flex-start; justify-content: flex-start; }
 #canvas.actual { max-width: none; max-height: none; }
+
+/* While the engine's Settings sheet is open it covers the column: the destination bar under the
+   frame (generated images go to …) and the status dock fold away, so the sheet reads as one
+   full-height page instead of stopping above a stray bar. */
+body.settings-open .genbar,
+body.settings-open #logdock { display: none; }
