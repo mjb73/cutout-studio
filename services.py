@@ -1651,9 +1651,17 @@ def photocraft_layer(layer_id: str) -> dict:
             raise RuntimeError("PhotoCraft has no image open — open the picture there first.")
         layers = doc.get("layers") or []
         target = None
-        for l in layers:
-            if str(l.get("id")) == str(layer_id) or str(l.get("name") or "") == str(layer_id):
-                target = l
+        if not layer_id or str(layer_id) == "@active":
+            # A drag that carries no layer identity (PhotoCraft's own layer panel offers no custom
+            # data): use the layer the user has selected, which is the one they dragged from.
+            wanted = doc.get("activeLayer")
+            target = next((l for l in layers if str(l.get("id")) == str(wanted)), None)
+            if target is None:
+                target = next((l for l in layers if l.get("visible")), None) or (layers[0] if layers else None)
+        else:
+            for l in layers:
+                if str(l.get("id")) == str(layer_id) or str(l.get("name") or "") == str(layer_id):
+                    target = l
         if target is None:
             raise RuntimeError(f"PhotoCraft has no layer called {layer_id!r} in {doc.get('name')!r}.")
         snap = {l["id"]: bool(l.get("visible")) for l in layers}
