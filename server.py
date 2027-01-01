@@ -54,13 +54,13 @@ def _json(payload: dict) -> str:
 
 
 @mcp.tool()
-def cutout_status() -> str:
+async def cutout_status() -> str:
     """Whether the local SAM3 stack is usable, which ComfyUI it is using, and the phrase chips."""
-    return _json(svc.status())
+    return _json(await asyncio.to_thread(svc.status))
 
 
 @mcp.tool()
-def cutout_segment(image_path: str, phrase: str, threshold: float = 0.5,
+async def cutout_segment(image_path: str, phrase: str, threshold: float = 0.5,
                    refine: int = 2, invert: bool = False) -> str:
     """Select what `phrase` names in an image and return the mask.
 
@@ -69,18 +69,18 @@ def cutout_segment(image_path: str, phrase: str, threshold: float = 0.5,
     removal). Returns mask_id, coverage %, bbox, warnings and the mask PNG path/URL.
     """
     try:
-        src = svc.stage_source(path=image_path)
-        out = svc.segment(src["id"], phrase, threshold=threshold, refine=refine, invert=invert)
+        src = await asyncio.to_thread(svc.stage_source, path=image_path)
+        out = await asyncio.to_thread(svc.segment, src["id"], phrase, threshold=threshold, refine=refine, invert=invert)
         out["source_id"] = src["id"]
         out["source_path"] = src["path"]
-        out["mask_path"] = svc.mask_file(out["mask_id"])
+        out["mask_path"] = await asyncio.to_thread(svc.mask_file, out["mask_id"])
         return _json(out)
     except (svc.BackendError, ValueError, FileNotFoundError) as e:
         raise RuntimeError(str(e)) from e
 
 
 @mcp.tool()
-def cutout_cutout(image_path: str, phrase: str, feather: float = 1.0,
+async def cutout_cutout(image_path: str, phrase: str, feather: float = 1.0,
                   background: str = "transparent", threshold: float = 0.5,
                   refine: int = 2, invert: bool = False) -> str:
     """Select the phrase and return a cut-out PNG (alpha) plus its path.
@@ -95,9 +95,9 @@ def cutout_cutout(image_path: str, phrase: str, feather: float = 1.0,
     elif background and background not in ("transparent", "none"):
         bg = {"type": "solid", "color": background}
     try:
-        src = svc.stage_source(path=image_path)
-        seg = svc.segment(src["id"], phrase, threshold=threshold, refine=refine, invert=invert)
-        made = svc.make_cutout(src["id"], seg["mask_id"], feather=feather, bg=bg)
+        src = await asyncio.to_thread(svc.stage_source, path=image_path)
+        seg = await asyncio.to_thread(svc.segment, src["id"], phrase, threshold=threshold, refine=refine, invert=invert)
+        made = await asyncio.to_thread(svc.make_cutout, src["id"], seg["mask_id"], feather=feather, bg=bg)
         return _json({"cutout_path": made["path"], "mask_path": seg["mask_url"],
                       "coverage": seg["coverage"], "warnings": seg["warnings"],
                       "elapsed": seg["elapsed"], "size": [made["width"], made["height"]]})
@@ -106,13 +106,13 @@ def cutout_cutout(image_path: str, phrase: str, feather: float = 1.0,
 
 
 @mcp.tool()
-def cutout_outline(image_path: str, phrase: str, simplify: float = 1.0,
+async def cutout_outline(image_path: str, phrase: str, simplify: float = 1.0,
                    threshold: float = 0.5, invert: bool = False) -> str:
     """The selection as polygons in image pixels — what a PhotoCraft lasso selection takes."""
     try:
-        src = svc.stage_source(path=image_path)
-        seg = svc.segment(src["id"], phrase, threshold=threshold, invert=invert)
-        rings = svc.outline(seg["mask_id"], simplify=simplify)
+        src = await asyncio.to_thread(svc.stage_source, path=image_path)
+        seg = await asyncio.to_thread(svc.segment, src["id"], phrase, threshold=threshold, invert=invert)
+        rings = await asyncio.to_thread(svc.outline, seg["mask_id"], simplify=simplify)
         return _json({"rings": rings["rings"], "points": rings["points"],
                       "count": rings["count"], "size": [rings["width"], rings["height"]],
                       "mask_url": seg["mask_url"], "coverage": seg["coverage"]})
@@ -121,7 +121,7 @@ def cutout_outline(image_path: str, phrase: str, simplify: float = 1.0,
 
 
 @mcp.tool()
-def cutout_from_photocraft(phrase: str, apply: str = "selection", feather: float = 1.0,
+async def cutout_from_photocraft(phrase: str, apply: str = "selection", feather: float = 1.0,
                            threshold: float = 0.5, refine: int = 2,
                            hair_refine: str = "off", refine_radius: float = 6.0,
                            hair_edge: bool = False, tightness: float = 1.8,
@@ -149,13 +149,13 @@ def cutout_from_photocraft(phrase: str, apply: str = "selection", feather: float
     mask, so the two numbers can be compared instead of assumed equal.
     """
     try:
-        pulled = svc.photocraft_pull()
+        pulled = await asyncio.to_thread(svc.photocraft_pull)
         src = pulled["source"]
-        seg = svc.segment(src["id"], phrase, threshold=threshold, refine=refine, invert=invert)
-        res = svc.send_to_photocraft(src["id"], seg["mask_id"], phrase=phrase,
-                                     mode="selection", feather=feather, apply=apply,
-                                     refine=hair_refine, refine_radius=refine_radius,
-                                     hair_edge=hair_edge, tightness=tightness)
+        seg = await asyncio.to_thread(svc.segment, src["id"], phrase, threshold=threshold, refine=refine, invert=invert)
+        res = await asyncio.to_thread(svc.send_to_photocraft, src["id"], seg["mask_id"], phrase=phrase,
+                                      mode="selection", feather=feather, apply=apply,
+                                      refine=hair_refine, refine_radius=refine_radius,
+                                      hair_edge=hair_edge, tightness=tightness)
         res["pulled_from"] = pulled["doc"]
         res["read_how"] = pulled["how"]
         res["coverage"] = seg["coverage"]
@@ -166,7 +166,7 @@ def cutout_from_photocraft(phrase: str, apply: str = "selection", feather: float
 
 
 @mcp.tool()
-def cutout_to_photocraft(image_path: str, phrase: str, feather: float = 1.0,
+async def cutout_to_photocraft(image_path: str, phrase: str, feather: float = 1.0,
                          background: str = "transparent", mode: str = "selection",
                          apply: str = "selection", hair_refine: str = "off",
                          refine_radius: float = 6.0) -> str:
@@ -185,17 +185,17 @@ def cutout_to_photocraft(image_path: str, phrase: str, feather: float = 1.0,
                      background hidden) or "layer" (subject copied onto its own layer).
     """
     try:
-        src = svc.stage_source(path=image_path)
-        seg = svc.segment(src["id"], phrase)
+        src = await asyncio.to_thread(svc.stage_source, path=image_path)
+        seg = await asyncio.to_thread(svc.segment, src["id"], phrase)
         bg = None
         if background and background.startswith("gradient:"):
             parts = background.split(":", 1)[1].split(",")
             bg = {"type": "gradient", "color": parts[0], "color2": parts[-1], "angle": 90}
         elif background and background not in ("transparent", "none"):
             bg = {"type": "solid", "color": background}
-        res = svc.send_to_photocraft(src["id"], seg["mask_id"], phrase=phrase, mode=mode,
-                                     feather=feather, bg=bg, apply=apply,
-                                     refine=hair_refine, refine_radius=refine_radius)
+        res = await asyncio.to_thread(svc.send_to_photocraft, src["id"], seg["mask_id"], phrase=phrase, mode=mode,
+                                      feather=feather, bg=bg, apply=apply,
+                                      refine=hair_refine, refine_radius=refine_radius)
         res["coverage"] = seg["coverage"]
         res["warnings"] = seg["warnings"]
         return _json(res)
@@ -204,7 +204,7 @@ def cutout_to_photocraft(image_path: str, phrase: str, feather: float = 1.0,
 
 
 @mcp.tool()
-def cutout_quick_export() -> str:
+async def cutout_quick_export() -> str:
     """Save the document open in PhotoCraft back beside the picture it came from.
 
     No parameters: the composite PhotoCraft is drawing (unsaved edits, adjustment layers, filters)
@@ -213,13 +213,13 @@ def cutout_quick_export() -> str:
     it was made from. Returns the written path, the version number and the folder.
     """
     try:
-        return _json(svc.quick_export())
+        return _json(await asyncio.to_thread(svc.quick_export))
     except (RuntimeError, OSError) as e:
         raise RuntimeError(str(e)) from e
 
 
 @mcp.tool()
-def cutout_adjustment(action: str = "add", kind: str = "vibrance",
+async def cutout_adjustment(action: str = "add", kind: str = "vibrance",
                       enabled: Optional[bool] = None) -> str:
     """Add or switch a post-processing adjustment layer in the document PhotoCraft has open.
 
@@ -231,13 +231,13 @@ def cutout_adjustment(action: str = "add", kind: str = "vibrance",
     kind: "vibrance" or "curves". enabled: the new choice for toggle/pref.
     """
     try:
-        return _json(svc.photocraft_adjustment(action, kind, enabled))
+        return _json(await asyncio.to_thread(svc.photocraft_adjustment, action, kind, enabled))
     except (RuntimeError, OSError) as e:
         raise RuntimeError(str(e)) from e
 
 
 @mcp.tool()
-def cutout_upscale(scale: str = "x2", engine: str = "kandinsky", artifact_fix: bool = True,
+async def cutout_upscale(scale: str = "x2", engine: str = "kandinsky", artifact_fix: bool = True,
                    origcopy: str = "off", creativity: Optional[int] = None,
                    colormatch: Optional[float] = None, overlap: Optional[float] = None,
                    seed: Optional[int] = None) -> str:
@@ -250,8 +250,8 @@ def cutout_upscale(scale: str = "x2", engine: str = "kandinsky", artifact_fix: b
     path and size.
     """
     try:
-        return _json(svc.upscale_active(scale, engine, artifact_fix, origcopy,
-                                        creativity, colormatch, overlap, seed))
+        return _json(await asyncio.to_thread(svc.upscale_active, scale, engine, artifact_fix, origcopy,
+                                             creativity, colormatch, overlap, seed))
     except (RuntimeError, ValueError, OSError) as e:
         raise RuntimeError(str(e)) from e
 
@@ -321,7 +321,7 @@ async def index() -> FileResponse:
 
 
 @app.get("/api/state")
-async def api_state() -> JSONResponse:
+def api_state() -> JSONResponse:
     st = svc.status()
     st["photocraft"] = svc.photocraft_status()
     st["pin"] = svc.photocraft_pin()
@@ -330,13 +330,19 @@ async def api_state() -> JSONResponse:
     return JSONResponse(st)
 
 
+MAX_UPLOAD_BYTES = 96 * 1024 * 1024  # a large TIFF/PNG scan, not a memory bomb
+
+
 @app.post("/api/upload")
 async def api_upload(file: UploadFile = File(...)) -> JSONResponse:
-    blob = await file.read()
+    blob = await file.read(MAX_UPLOAD_BYTES + 1)
     if not blob:
         raise HTTPException(400, "Empty upload")
+    if len(blob) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"Upload is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
     try:
-        return JSONResponse(svc.stage_source(blob=blob, name=file.filename))
+        out = await asyncio.to_thread(svc.stage_source, blob=blob, name=file.filename)
+        return JSONResponse(out)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, f"Cannot read that image: {e}")
 
@@ -369,6 +375,8 @@ def api_cutout(body: CutoutIn) -> JSONResponse:
                                hair_edge=body.hair_edge, tightness=body.tightness)
     except (ValueError, FileNotFoundError, KeyError) as e:
         raise HTTPException(400, str(e))
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        raise HTTPException(503, f"Cut-out failed: {e}")
     made.pop("png", None)
     return JSONResponse(made)
 
@@ -411,7 +419,7 @@ def api_window_close() -> JSONResponse:
     touched: no match, nothing killed.
     """
     pids = subprocess.run(
-        ["pgrep", "-f", "--", "app=http://127.0.0.1:7887/"],
+        ["pgrep", "-f", "--", f"app=http://127.0.0.1:{PORT}/"],
         capture_output=True, text=True,
     ).stdout.split()
     closed = []
@@ -461,13 +469,13 @@ def api_pc_refs() -> JSONResponse:
 class AdjustmentIn(BaseModel):
     """Post-processing: which item, and whether to add or switch it (no other parameters)."""
     action: str = "add"            # add | enable | disable | toggle | pref | state
-    kind: str = ""                 # vibrance | curves | macro
+    kind: str = ""                 # vibrance | curves
     enabled: Optional[bool] = None  # the new choice, for toggle/pref
 
 
 @app.post("/api/photocraft/adjustment")
 def api_pc_adjustment(body: AdjustmentIn) -> JSONResponse:
-    """Add or switch a post-processing item (Vibrance, Curves, Finish) in the open document."""
+    """Add or switch a post-processing item (Vibrance, Curves) in the open document."""
     try:
         return JSONResponse(svc.photocraft_adjustment(body.action, body.kind, body.enabled))
     except RuntimeError as e:
@@ -587,9 +595,69 @@ def _ai_up() -> bool:
         return s.connect_ex(("127.0.0.1", AI_PORT)) == 0
 
 
+
+# ── Shared-secret access control ─────────────────────────────────────────────────────────────
+# Both PhotoCraft apps listen on 0.0.0.0 for tailnet/LAN use. Loopback callers (this PC, the
+# panel's own server-side bridge, local scripts) stay unrestricted; every other client must
+# present the shared token (query ?token=, header X-App-Token, or the cookie set by a ?token= visit).
+_AUTH_TOKEN_FILE = os.path.expanduser("~/.config/photocraft-ai/app-token")
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
+def _load_auth_token() -> str:
+    import secrets
+    try:
+        tok = open(_AUTH_TOKEN_FILE).read().strip()
+        if tok:
+            return tok
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(_AUTH_TOKEN_FILE), exist_ok=True)
+    tok = secrets.token_urlsafe(32)
+    fd = os.open(_AUTH_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(tok)
+    return tok
+
+
+AUTH_TOKEN = _load_auth_token()
+
+
+def _token_matches(supplied: str) -> bool:
+    import hmac
+    return bool(supplied) and hmac.compare_digest(supplied, AUTH_TOKEN)
+
+
+@app.middleware("http")
+async def _require_token(request, call_next):
+    from fastapi.responses import HTMLResponse
+    client = request.client.host if request.client else ""
+    qp_token = request.query_params.get("token") or ""
+    supplied = request.headers.get("x-app-token") or qp_token or request.cookies.get("app_token") or ""
+    if client in _LOOPBACK_HOSTS or _token_matches(supplied):
+        resp = await call_next(request)
+        if qp_token and _token_matches(qp_token):
+            resp.set_cookie("app_token", AUTH_TOKEN, max_age=30 * 86400, httponly=True, samesite="lax")
+        return resp
+    if request.method in ("GET", "HEAD") and request.headers.get("accept", "").startswith("text/html"):
+        return HTMLResponse(
+            "<!doctype html><meta charset=utf-8><title>PhotoCraft — token needed</title>"
+            "<body style='font:16px system-ui;background:#111;color:#ddd;padding:40px'>"
+            "<h2>This app needs its access token</h2>"
+            "<p>Open it once with <code>?token=&lt;token&gt;</code> appended to the address "
+            "(the token is in <code>~/.config/photocraft-ai/app-token</code> on the host). "
+            "The browser remembers it for 30 days.</p></body>", status_code=401)
+    return JSONResponse({"status": "error",
+                         "message": "Authentication required: send the shared token via ?token=, "
+                                    "the X-App-Token header or the app_token cookie."},
+                        status_code=401)
+
+
 @app.get("/api/ai/status")
 def api_ai_status() -> JSONResponse:
-    return JSONResponse({"up": _ai_up(), "port": AI_PORT, "mode": svc.ai_mode()})
+    # token: lets the page build the engine iframe URL when the panel itself is opened remotely
+    return JSONResponse({"up": _ai_up(), "port": AI_PORT, "mode": svc.ai_mode(),
+                         "token": AUTH_TOKEN})
 
 
 @app.post("/api/ai/start")
@@ -666,7 +734,20 @@ async def api_pose_handoff(body: PoseHandoffIn) -> JSONResponse:
         raise HTTPException(500, f"{type(e).__name__}: {e}")
 
 
-app.mount("/files", StaticFiles(directory=svc.DATA), name="files")
+class _ImageOnlyFiles(StaticFiles):
+    """Serve the store's pictures only — data/*.json (settings, origin map) must not be readable."""
+
+    _OK = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".pbm", ".svg", ".geojson")
+
+    async def get_response(self, path: str, scope) -> Any:
+        import os as _os
+        if not path.lower().endswith(self._OK):
+            from starlette.responses import Response
+            return Response(status_code=404)
+        return await super().get_response(path, scope)
+
+
+app.mount("/files", _ImageOnlyFiles(directory=svc.DATA), name="files")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 app.mount("/mcp", mcp.streamable_http_app())
 

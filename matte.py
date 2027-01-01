@@ -18,6 +18,7 @@ from PIL import Image
 MODEL = os.path.expanduser("~/.rembg/models/birefnet-portrait/birefnet-portrait.onnx")
 V2_MODEL = "birefnet_v2_dis5k_bf16.safetensors"   # ComfyUI background_removal model
 _session = None
+_V2_RETRY_S = 60.0
 _v2_state: dict = {}   # {"ok": bool, "host": str, "input_dir": str, "output_dir": str}
 
 
@@ -35,8 +36,11 @@ def _v2_backend() -> "dict | None":
     Checked once per process: the node's combo is rebuilt per request, so a stack that already
     knows the file answers immediately, and a stack without it (or not running) costs one probe.
     """
+    # Positive answers are cached for the process; a failed probe is retried after a TTL so a
+    # ComfyUI restart does not leave every later matte on the weaker ONNX fallback.
     if "ok" in _v2_state:
-        return _v2_state if _v2_state["ok"] else None
+        if _v2_state["ok"] or (time.time() - _v2_state.get("at", 0.0)) < _V2_RETRY_S:
+            return _v2_state if _v2_state["ok"] else None
     host, stack_dir = None, None
     for b in _config().get("backends") or []:
         if ":8188" in str(b.get("host", "")):
@@ -50,7 +54,7 @@ def _v2_backend() -> "dict | None":
         ok = r.status_code == 200 and V2_MODEL in opts
     except (requests.exceptions.RequestException, ValueError, KeyError, IndexError, TypeError):
         ok = False
-    _v2_state.update({"ok": ok, "host": host,
+    _v2_state.update({"ok": ok, "at": time.time(), "host": host,
                       "input_dir": os.path.expanduser(os.path.join(stack_dir or "", "input")),
                       "output_dir": os.path.expanduser(os.path.join(stack_dir or "", "output"))})
     return _v2_state if ok else None

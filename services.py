@@ -27,6 +27,8 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from typing import Any, Optional
@@ -36,6 +38,8 @@ import requests
 from PIL import Image, ImageFilter
 
 log = logging.getLogger("cutout")
+_MATTE_LOCK = threading.Lock()
+_ORIGINS_LOCK = threading.Lock()
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
@@ -181,6 +185,19 @@ def status() -> dict:
 
 # ---------------------------------------------------------------- sources
 
+#: Folders a local image path may be read from (never the whole home directory).
+SOURCE_ROOTS = (os.path.expanduser("~/Pictures"),
+                os.path.expanduser("~/personal-files/python-projects/pose-library"),
+                os.path.expanduser("~/comfy"))
+
+
+def _check_source_path(path: str) -> str:
+    full = os.path.realpath(os.path.expanduser(path))
+    if not any(full.startswith(os.path.realpath(r) + os.sep) for r in SOURCE_ROOTS):
+        raise ValueError("that path is outside the folders this app may read images from")
+    return full
+
+
 def stage_source(path: Optional[str] = None, blob: Optional[bytes] = None,
                  name: Optional[str] = None) -> dict:
     """Copy an image into the app's own store and return its id.
@@ -190,7 +207,7 @@ def stage_source(path: Optional[str] = None, blob: Optional[bytes] = None,
     if blob is None:
         if not path:
             raise ValueError("give a path or bytes")
-        with open(_p(path), "rb") as fh:
+        with open(_check_source_path(path), "rb") as fh:
             blob = fh.read()
         name = name or os.path.basename(path)
     im = Image.open(io.BytesIO(blob))
@@ -200,6 +217,10 @@ def stage_source(path: Optional[str] = None, blob: Optional[bytes] = None,
     sid = uuid.uuid4().hex[:12]
     dest = os.path.join(SOURCES, f"{sid}.png")
     im.save(dest)
+    try:
+        prune_staged()
+    except Exception:  # noqa: BLE001 - housekeeping must never fail a pull
+        pass
     return {"id": sid, "width": im.width, "height": im.height,
             "path": dest, "name": name or f"{sid}.png",
             "url": f"/files/sources/{sid}.png"}
@@ -489,25 +510,39 @@ def segment(sid: str, phrase: str, threshold: float = 0.5, refine: int = 2,
 
 # ---------------------------------------------------------------- cut-out & outline
 
+_MASK_ID_RE = re.compile(r"^[0-9a-f]{6,24}$")
+
+
+def _valid_mask_id(mask_id: str) -> str:
+    mid = str(mask_id or "")
+    if not _MASK_ID_RE.match(mid):
+        raise ValueError(f"bad mask id {mask_id!r} — expected the id /api/segment returned")
+    return mid
+
+
 def mask_file(mask_id: str) -> Optional[str]:
     """The PNG this mask is stored as, or None if it is not on disk."""
-    rec = _mask_store.get(mask_id)
+    mid = _valid_mask_id(mask_id)
+    rec = _mask_store.get(mid)
     if rec and rec.get("png") and os.path.isfile(rec["png"]):
         return rec["png"]
-    for name in os.listdir(MASKS):
-        if name.startswith(mask_id):
+    for name in sorted(os.listdir(MASKS)):
+        if name.startswith(mid + "_") or name == mid + ".png":
             return os.path.join(MASKS, name)
     return None
 
 
 def _mask_array(mask_id: str) -> np.ndarray:
-    rec = _mask_store.get(mask_id)
+    mid = _valid_mask_id(mask_id)
+    rec = _mask_store.get(mid)
     if rec:
         return rec["mask"]
-    for name in os.listdir(MASKS):
-        if name.startswith(mask_id):
+    for name in sorted(os.listdir(MASKS)):
+        if name.startswith(mid + "_") or name == mid + ".png":
             arr = np.array(Image.open(os.path.join(MASKS, name)).convert("L")) > 127
-            _mask_store[mask_id] = {"mask": arr, "png": os.path.join(MASKS, name)}
+            if len(_mask_store) >= 16:
+                _mask_store.pop(next(iter(_mask_store)))
+            _mask_store[mid] = {"mask": arr, "png": os.path.join(MASKS, name)}
             return arr
     raise KeyError(mask_id)
 
@@ -544,8 +579,10 @@ def make_cutout(sid: str, mask_id: str, feather: float = 1.0,
     hair_edge=True cuts with the PixelMatte hair matte (hairmatte.py) instead of the binary mask,
     so the returned cut-out preview shows the same strand-accurate edge that goes to PhotoCraft.
     """
+    hair_used = False
     if hair_edge and hair_edge_available():
         made_matte = hair_edge_matte(sid, mask_id, tightness=tightness)
+        hair_used = True
         with Image.open(made_matte["path"]) as m_im:
             out = m_im.convert("RGBA")
         path = os.path.join(CUTOUTS, f"{sid}_{mask_id}_hair.png")
@@ -593,7 +630,8 @@ def make_cutout(sid: str, mask_id: str, feather: float = 1.0,
     out.save(buf, format="PNG")
     return {"path": path, "png": buf.getvalue(), "width": out.width, "height": out.height,
             "url": f"/files/cutouts/{os.path.basename(path)}" if path else None,
-            "solid": back is not None}
+            "solid": back is not None,
+            "hair_edge_skipped": bool(hair_edge and not hair_used)}
 
 
 def _rdp(points: list[list[float]], eps: float) -> list[list[float]]:
@@ -842,6 +880,10 @@ _QUICK_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 # or the `format` parameter): a finished portrait is a large 1024x1536+ picture, and WebP keeps it
 # near-lossless at a fraction of the PNG's size.
 QUICK_EXPORT_DEFAULT_FORMAT = "webp"
+# Best-quality WebP: quality 100 + method 6 (the slowest, most thorough libwebp search). Near
+# lossless at a fraction of the PNG's bytes; override with `quick_export_webp_quality` in config.
+QUICK_EXPORT_WEBP_QUALITY = 100
+QUICK_EXPORT_WEBP_METHOD = 6
 
 
 def quick_export_format(fmt: Optional[str] = None) -> str:
@@ -873,6 +915,15 @@ def matte_cutout(sid: str, mask_id: str) -> dict:
     """
     import matte as engine   # the ONNX session is heavy; import only when asked for a matte
 
+    if not _MATTE_LOCK.acquire(timeout=600):
+        raise RuntimeError("another matte is still running — try again in a moment")
+    try:
+        return _matte_cutout_locked(sid, mask_id, engine)
+    finally:
+        _MATTE_LOCK.release()
+
+
+def _matte_cutout_locked(sid: str, mask_id: str, engine) -> dict:
     src = Image.open(source_path(sid)).convert("RGB")
     mask = _mask_array(mask_id)
     res = engine.compose(src, mask)
@@ -903,7 +954,13 @@ def hair_edge_matte(sid: str, mask_id: str, tightness: float = 1.8,
                 im.size, Image.NEAREST)) > 127
     os.makedirs(PHOTOCRAFT_MATTE_DIR, exist_ok=True)
     out = os.path.join(PHOTOCRAFT_MATTE_DIR, f"matte-hair-{sid}-{mask_id}.png")
-    return hairmatte.run(src_path, mask, out, tightness=tightness, floor=floor)
+    tmp = os.path.join(PHOTOCRAFT_MATTE_DIR, f".tmp-{uuid.uuid4().hex[:8]}-matte-hair-{sid}-{mask_id}.png")
+    with _MATTE_LOCK:
+        res = hairmatte.run(src_path, mask, tmp, tightness=tightness, floor=floor)
+        os.replace(tmp, out)
+    if isinstance(res, dict):
+        res["path"] = out
+    return res
 
 
 def hair_edge_available() -> bool:
@@ -1020,6 +1077,62 @@ def photocraft_pin() -> Optional[dict]:
     return dict(_pc_pin) if _pc_pin else None
 
 
+#: staged-file retention: keep at most KEEP newest files per store and drop files older than MAX_AGE_DAYS.
+KEEP_PER_DIR = 200
+MAX_AGE_DAYS = 14
+_last_prune = [0.0]
+
+
+def _prune_dir(folder: str, keep: int = KEEP_PER_DIR, max_age_days: float = MAX_AGE_DAYS) -> int:
+    try:
+        names = [os.path.join(folder, n) for n in os.listdir(folder)]
+    except OSError:
+        return 0
+    files = [f for f in names if os.path.isfile(f) and not os.path.basename(f).startswith(".")]
+    files.sort(key=lambda f: os.path.getmtime(f), reverse=True)
+    removed = 0
+    cutoff = time.time() - max_age_days * 86400
+    for i, f in enumerate(files):
+        try:
+            if i >= keep or os.path.getmtime(f) < cutoff:
+                os.remove(f)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def prune_staged(force: bool = False) -> int:
+    """Drop old staged sources/masks/cutouts/scratch exports so the store cannot grow forever."""
+    now = time.time()
+    if not force and now - _last_prune[0] < 600:
+        return 0
+    _last_prune[0] = now
+    total = 0
+    for folder in (SOURCES, MASKS, CUTOUTS, PHOTOCRAFT_PULL_DIR, PHOTOCRAFT_MATTE_DIR,
+                   PHOTOCRAFT_QUICK_DIR, PHOTOCRAFT_AI_DIR):
+        total += _prune_dir(folder)
+    # ComfyUI input copies made for segmentation
+    try:
+        for backend in (CFG.get("backends") or []):
+            inp = os.path.join(_p(backend.get("dir") or ""), "input")
+            if not backend.get("dir") or not os.path.isdir(inp):
+                continue
+            for n in os.listdir(inp):
+                if n.startswith("cutout_") and n.endswith(".png"):
+                    f = os.path.join(inp, n)
+                    try:
+                        if os.path.getmtime(f) < now - MAX_AGE_DAYS * 86400:
+                            os.remove(f); total += 1
+                    except OSError:
+                        pass
+    except Exception:  # noqa: BLE001 - housekeeping only
+        pass
+    if total:
+        log.info("pruned %d stale staged files", total)
+    return total
+
+
 def reset_state() -> dict:
     """Forget everything the app was holding: staged sources, masks, and the PhotoCraft pin.
 
@@ -1030,6 +1143,7 @@ def reset_state() -> dict:
     global _pc_pin
     _pc_pin = None
     _mask_store.clear()
+    prune_staged(force=True)
     return {"ok": True, "mask_store": len(_mask_store), "pin": None}
 
 
@@ -1364,11 +1478,11 @@ def photocraft_doc(timeout: float = 8.0) -> dict:
         st["doc"] = None
         return st
 
-    async def _read(session):
-        return await asyncio.wait_for(_pc_doc(session), timeout=timeout)
+    async def _bounded():
+        return await asyncio.wait_for(_pc_bridge(lambda s: _pc_doc(s)), timeout=timeout)
 
     try:
-        doc = asyncio.run(_pc_bridge(_read))
+        doc = asyncio.run(_bounded())
     except Exception as e:  # noqa: BLE001 - the line is informational
         st["doc"] = None
         # An occluded PhotoCraft answers nothing at all; a dead or restarted one arrives wrapped in
@@ -2041,22 +2155,24 @@ def remember_ai_origin(delivered: str, origin: str) -> None:
     """
     if not delivered or not origin:
         return
-    data = _origin_map()
-    data[os.path.abspath(delivered)] = os.path.abspath(origin)
-    data[os.path.basename(delivered)] = os.path.abspath(origin)
-    tmp = AI_ORIGINS + ".tmp"
-    try:
-        os.makedirs(DATA, exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=1)
-        os.replace(tmp, AI_ORIGINS)
-    except OSError as e:  # noqa: BLE001 - the picture is already delivered; this is metadata
-        # A failed replace would otherwise leave ai-origins.json.tmp behind on every delivery.
+    with _ORIGINS_LOCK:
+        data = _origin_map()
+        data[os.path.abspath(delivered)] = os.path.abspath(origin)
+        data[os.path.basename(delivered)] = os.path.abspath(origin)
+        tmp = ""
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        log.warning("could not record where %s came from: %s", delivered, e)
+            os.makedirs(DATA, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=DATA, prefix="ai-origins-", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=1)
+            os.replace(tmp, AI_ORIGINS)
+        except OSError as e:  # noqa: BLE001 - the picture is already delivered; this is metadata
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            log.warning("could not record where %s came from: %s", delivered, e)
 
 
 def _comfy_output_root() -> str:
@@ -2081,7 +2197,14 @@ def comfy_source_path(filename: str, subfolder: str = "") -> Optional[str]:
     """The render in ComfyUI's output tree, or None when it is not where the engine said it is."""
     if not filename:
         return None
-    path = os.path.join(_comfy_output_root(), subfolder or "", filename)
+    root = os.path.realpath(_comfy_output_root())
+    if os.path.isabs(filename) or os.path.isabs(subfolder or ""):
+        return None
+    if ".." in filename.split("/") + (subfolder or "").split("/"):
+        return None
+    path = os.path.realpath(os.path.join(root, subfolder or "", filename))
+    if not path.startswith(root + os.sep):
+        return None
     return path if os.path.isfile(path) else None
 
 
@@ -2196,9 +2319,10 @@ def quick_export(fmt: Optional[str] = None) -> dict:
                     flat.paste(rgb, mask=rgb.split()[-1])
                     flat.save(dest, quality=95, subsampling=0)
                 elif ext == ".webp":
-                    # WebP keeps alpha on its own; quality 95 / method 6 is near-lossless and still
-                    # a third of the PNG's bytes on a portrait this size.
-                    im.save(dest, format="WEBP", quality=95, method=6)
+                    # WebP keeps alpha on its own; quality 100 / method 6 is the best libwebp gives
+                    # without going lossless.
+                    q = int(CFG.get("quick_export_webp_quality") or QUICK_EXPORT_WEBP_QUALITY)
+                    im.save(dest, format="WEBP", quality=max(1, min(100, q)), method=6)
                 else:
                     im.save(dest)
     finally:
@@ -2434,10 +2558,12 @@ async def _pc_deliver_matte(session, png: str, doc_name: str, layer_name: str) -
     # has the same requirement. Non-destructive - the layer is still there, just hidden.
     hidden = None
     if source_layer and source_layer != new_id:
+        src_row = next((l for l in (doc.get("layers") or []) if l.get("id") == source_layer), None)
         try:
-            await _pc_run(session, "layer.select", {"layer": source_layer}, timeout=60)
-            await _pc_run(session, "layer.hideLayers", {}, timeout=60)
-            hidden = source_layer
+            if src_row is not None and bool(src_row.get("visible")):
+                await _pc_run(session, "layer.select", {"layer": source_layer}, timeout=60)
+                await _pc_run(session, "layer.hideLayers", {}, timeout=60)
+                hidden = source_layer
         except Exception as e:  # noqa: BLE001 - the cut-out is still delivered
             log.warning("could not hide the source layer: %s", e)
     await _pc_run(session, "layer.select", {"layer": new_id}, timeout=60)
@@ -2691,12 +2817,13 @@ def pose_handoff(pose_bytes: bytes, name: str = "pose", mode: str = "image1",
         raise ValueError("mode=pair needs the source picture as well")
     os.makedirs(PHOTOCRAFT_AI_DIR, exist_ok=True)
     stem = _slug(name or "pose")
-    pose_path = os.path.join(PHOTOCRAFT_AI_DIR, f"pose-{stem}.png")
+    uniq = uuid.uuid4().hex[:6]
+    pose_path = os.path.join(PHOTOCRAFT_AI_DIR, f"pose-{stem}-{uniq}.png")
     with open(pose_path, "wb") as fh:
         fh.write(pose_bytes)
     source_path = None
     if source_bytes:
-        source_path = os.path.join(PHOTOCRAFT_AI_DIR, f"pose-{stem}-source.png")
+        source_path = os.path.join(PHOTOCRAFT_AI_DIR, f"pose-{stem}-{uniq}-source.png")
         with open(source_path, "wb") as fh:
             fh.write(source_bytes)
 
@@ -2742,7 +2869,10 @@ def deliver_ai_image(data: bytes, prompt: str = "", mode: Optional[str] = None,
     arrives as its own document, so Quick Export can put the post-processed version back beside the
     render it was made from instead of beside the copy PhotoCraft opens.
     """
-    mode = ai_mode(mode)
+    if mode is None:
+        mode = _ai_mode
+    if mode not in PHOTOCRAFT_AI_MODES:
+        raise ValueError(f"unknown mode {mode!r} — document or layer")
     os.makedirs(PHOTOCRAFT_AI_DIR, exist_ok=True)
     path = os.path.join(PHOTOCRAFT_AI_DIR, name or ai_filename(prompt))
     with open(path, "wb") as fh:
@@ -2800,15 +2930,6 @@ def deliver_ai_image(data: bytes, prompt: str = "", mode: Optional[str] = None,
     # A picture that has just arrived is finished the way the user left the section: the ticked
     # adjustments are added above it before the panel even reports the delivery.
     info["adjustments"] = _apply_postprocess_prefs()
-    # The Macro is the heavier finishing move: it builds the layered look and writes a PSD beside
-    # the render. A failure here must not lose the delivery that already happened.
-    if postprocess_prefs().get("macro"):
-        try:
-            info["macro"] = apply_macro(origin_path=origin or "")
-            info["adjustments"].append(MACRO_LABEL)
-        except Exception as e:  # noqa: BLE001
-            log.warning("Macro failed after delivery: %s", _plain_error(e))
-            info["macro"] = {"error": _plain_error(e)}
     return info
 
 
@@ -2847,11 +2968,14 @@ async def _pc_adjust_add(session, kind: str) -> dict:
         await _pc_run(session, "layer.selectTop", {}, timeout=60)
         doc = await _pc_doc(session)
     known = {l.get("id") for l in (doc.get("layers") or [])}
-    await _pc_run(session, f"layer.newAdjustmentLayer.{kind}",
-                  ADJUSTMENT_DEFAULTS[kind], timeout=180)
+    await _pc_run_checked(session, f"layer.newAdjustmentLayer.{kind}",
+                          ADJUSTMENT_DEFAULTS[kind], timeout=180)
     after = await _pc_doc(session)
     fresh = [l for l in (after.get("layers") or []) if l.get("id") not in known]
-    layer = fresh[0] if fresh else {}
+    if not fresh:
+        raise RuntimeError(f"PhotoCraft did not add a {ADJUSTMENT_LABELS[kind]} layer — "
+                           f"the command may have been refused")
+    layer = fresh[0]
     rows = after.get("layers") or []
     at = next((i for i, l in enumerate(rows) if l.get("id") == layer.get("id")), None)
     under = rows[at + 1].get("name") if at is not None and at + 1 < len(rows) else ""
@@ -2882,7 +3006,7 @@ async def _pc_adjust_visible(session, kind: str, visible: bool) -> dict:
         lid = layer.get("id")
         # The visibility commands read the active layer, so select the one being switched.
         await _pc_run(session, "layer.select", {"layer": lid}, timeout=60)
-        await _pc_run(session, cmd, {"layer": lid}, timeout=60)
+        await _pc_run_checked(session, cmd, {"layer": lid}, timeout=60)
     after = await _pc_doc(session)
     if was_active and any(l.get("id") == was_active for l in (after.get("layers") or [])):
         # Switching a layer is not a reason to move the user's selection: put it back, or the active
@@ -2910,12 +3034,6 @@ def photocraft_adjustment_state() -> dict:
             kinds[kind] = {"count": len(layers),
                            "visible": any(bool(l.get("visible")) for l in layers),
                            "layer": layers[0].get("name") if layers else None}
-        has_macro = bool(doc.get("name")) and _macro_applied(doc)
-        kinds["macro"] = {"count": 1 if has_macro else 0, "visible": has_macro,
-                          "layer": MACRO_FILL_NAME if has_macro else None}
-        kinds["hair_edge"] = {"count": 1 if hair_edge_available() else 0,
-                              "visible": bool(postprocess_prefs().get("hair_edge")),
-                              "layer": None}
         return {"doc": doc.get("name"), "kinds": kinds}
     out = asyncio.run(_pc_bridge(work))
     out["prefs"] = postprocess_prefs()
@@ -2923,14 +3041,8 @@ def photocraft_adjustment_state() -> dict:
 
 
 def postprocess_prefs() -> dict:
-    """Which post-processing items the user left ticked — applied to every picture that arrives afterwards.
-
-    hair_edge is off unless the user turns it on: the SAM3.1 "subject" lasso is the default mask.
-    """
-    keys = list(ADJUSTMENT_DEFAULTS) + ["macro", "hair_edge"]
-    # hair_edge (the Finish macro's PixelMatte hair matte) is OFF by default: with hair out of the
-    # picture the lasso mask from SAM3.1 "subject" is the cleaner outline, and the PixelMatte route
-    # spends a second matte pass fighting hair that is not there.
+    """Which post-processing items the user left ticked — applied to every picture that arrives afterwards."""
+    keys = list(ADJUSTMENT_DEFAULTS)
     defaults = {k: False for k in keys}
     try:
         with open(POST_PREFS, encoding="utf-8") as fh:
@@ -2986,70 +3098,6 @@ def _apply_postprocess_prefs() -> list[str]:
         return done
 
 
-# ---------------------------------------------------------------------------------------------
-# Macro: the optional one-press finish that turns a generated render into a layered PSD.
-#
-# Modelled on the user's own hand-built document (testmontage.psd next to the render it was made
-# from): the grey studio backdrop becomes warm terracotta with a soft glow behind the subject,
-# while the subject itself is restored from the untouched original and the whole picture gets a
-# mild grade. Every step is a real PhotoCraft layer, so the exported PSD stays editable.
-#
-# Layer stack, bottom to top:
-#   Layer 0                 the render (untouched)
-#   Layer 2 copy            solid #164F8C fill, Color blend — greys take this hue
-#   Hue/Saturation 1        hue +169, sat -20, lightness -42 — rotates that blue to terracotta
-#   Levels 1                gamma 9.99 through a soft radial mask — the glow on the backdrop
-#   Brightness/Contrast 1   brightness +21
-#   Layer 0 copy            the original again, masked to the subject — the person keeps his colours
-#   Color and vibrance 1    vibrance +30
-#   Curves 1                the house curve, same points as the Curves post-processing layer
-#
-# The radial mask geometry is the one fitted to the reference PSD against a 960 px wide render and
-# scales with the document width / height.
-# ---------------------------------------------------------------------------------------------
-MACRO_LABEL = "Finish"
-MACRO_FILL_NAME = "Layer 2 copy"
-MACRO_COPY_NAME = "Layer 0 copy"
-# The Finish stack wants headroom: a 1024x1408 (3:4, 1.5 MP) render is grown upward to 1024x1536
-# (2:3, 1.57 MP) before the layers are built. The glow ellipse is placed as fractions of the
-# document height and the PSD is framed from the document, so the growth has to happen first.
-MACRO_CANVAS_HEIGHT = 1536
-
-MACRO_RECIPE = {
-    "fill": "#164F8C",
-    "hue_saturation": {"hue": 169, "saturation": -20, "lightness": -42},
-    "levels": {"gamma": 9.99},
-    # The glow is a LIVE vector mask ellipse on the Levels layer: radius/feather are fractions
-    # of the document width, strength is the layer's opacity. The reference's baked radial
-    # gradient mask (160->0 across 75 %W) is matched by ellipse 0.458 W, feather 0.240 W,
-    # opacity 0.63 — mean abs diff 0.43/255 against the painted version.
-    "glow": {"cx": 0.479, "cy": 0.326, "radius": 0.458, "feather": 0.240, "opacity": 0.63},
-    "brightness_contrast": {"brightness": 21, "contrast": 0},
-    "curves": ADJUSTMENT_DEFAULTS["curves"],
-}
-
-
-def _macro_ellipse_path(cx: float, cy: float, radius: float) -> dict:
-    """A circular subpath (4 bezier knots, kappa handles) for PhotoCraft's `path` parameter."""
-    k = radius * 0.5522847498
-
-    def knot(ax, ay, ix, iy, ox, oy):
-        return {"anchor": [ax, ay], "in": [ix, iy], "out": [ox, oy], "smooth": True}
-
-    return {"subpaths": [{"closed": True, "op": "combine", "knots": [
-        knot(cx + radius, cy, cx + radius, cy - k, cx + radius, cy + k),
-        knot(cx, cy + radius, cx + k, cy + radius, cx - k, cy + radius),
-        knot(cx - radius, cy, cx - radius, cy + k, cx - radius, cy - k),
-        knot(cx, cy - radius, cx - k, cy - radius, cx + k, cy - radius),
-    ]}], "fillRule": "nonzero", "inverted": False}
-
-
-def _macro_applied(doc: dict) -> bool:
-    """Does this document already carry the Macro's first layer (the Color-blend solid fill)?"""
-    return any(l.get("name") == MACRO_FILL_NAME and str(l.get("blend", "")).lower() == "color"
-               for l in (doc.get("layers") or []))
-
-
 async def _pc_run_checked(session, cmd: str, params: dict, timeout: float = 180.0):
     """`_pc_run`, but a refusal raises instead of returning an error the caller has to spot."""
     res = await _pc_run(session, cmd, params, timeout=timeout)
@@ -3067,593 +3115,6 @@ async def _pc_run_checked(session, cmd: str, params: dict, timeout: float = 180.
     return payload if payload is not None else txt
 
 
-async def _pc_new_layer(session, cmd: str, params: dict, timeout: float = 180.0):
-    """Run a layer-creating command and return the id of the layer it added."""
-    doc = await _pc_doc(session)
-    known = {l.get("id") for l in (doc.get("layers") or [])}
-    payload = await _pc_run_checked(session, cmd, params, timeout=timeout)
-    new_id = payload.get("layer") if isinstance(payload, dict) else None
-    if new_id is None:
-        after = await _pc_doc(session)
-        fresh = [l.get("id") for l in (after.get("layers") or []) if l.get("id") not in known]
-        new_id = fresh[0] if fresh else None
-    if new_id is None:
-        raise RuntimeError(f"PhotoCraft ran {cmd} but no new layer appeared in the document")
-    return new_id
-
-
-async def _pc_macro_mask_alpha(session, layer_id: int) -> np.ndarray:
-    """The layer's mask as a 0..1 array, read back through PhotoCraft itself.
-
-    Isolating the masked layer and exporting the document as PNG keeps the transparency, and the
-    alpha channel is exactly the layer mask. The export goes through `_pc_export_copy` so the
-    user's document is not renamed; every layer's visibility is put back afterwards.
-    """
-    os.makedirs(PHOTOCRAFT_QUICK_DIR, exist_ok=True)
-    staged = os.path.join(PHOTOCRAFT_QUICK_DIR, f"macro-mask-{uuid.uuid4().hex[:6]}.png")
-    doc = await _pc_doc(session)
-    shown = [l["id"] for l in (doc.get("layers") or []) if l.get("visible")]
-    try:
-        await _pc_run_checked(session, "layer.showOnly", {"layer": layer_id}, timeout=60)
-        await _pc_export_copy(session, staged, "Macro mask preview")
-        with Image.open(staged) as im:
-            return np.asarray(im.convert("RGBA"), dtype=np.float32)[..., 3] / 255.0
-    finally:
-        for lid in shown:
-            try:
-                await _pc_run(session, "layer.showLayers", {"layer": lid}, timeout=30)
-            except Exception:  # noqa: BLE001 - visibility restore is best effort
-                pass
-        try:
-            os.remove(staged)
-        except OSError:
-            pass
-
-
-def _macro_bg_points(render_path: str) -> list[list[int]]:
-    """Two background sample points for the Macro's Color Range mask: a flat spot near the top and near the bottom.
-
-    The user's own recipe for the reference document: Color Range sampled from two background
-    points (one near the top, one near the bottom), then the selection inverted. The render is a
-    smooth backdrop behind a detailed subject, so the flattest 13x13 patch in a band near the top
-    edge and the flattest one in a band near the bottom edge are backdrop points on any picture.
-    """
-    with Image.open(render_path) as im:
-        rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
-    h, w = rgb.shape[:2]
-    step = max(6, w // 80)
-
-    def flattest(rows: range, cols: list[int]) -> list[int]:
-        best: Optional[tuple[float, int, int]] = None
-        for y in rows:
-            for x in cols:
-                patch = rgb[max(0, y - 6):min(h, y + 7), max(0, x - 6):min(w, x + 7)]
-                if patch.size == 0:
-                    continue
-                lum = patch.mean(axis=2)
-                score = (float(patch.std(axis=(0, 1)).mean())
-                         + float(np.abs(np.diff(lum, axis=1)).mean()) * 2.0
-                         + float(np.abs(np.diff(lum, axis=0)).mean()) * 2.0)
-                if best is None or score < best[0]:
-                    best = (score, x, y)
-        return [best[1], best[2]] if best else [3, 3]
-
-    # Sample in the outer margins only: a plain backdrop lives at the edges, while cloth folds and
-    # skin in the middle of the picture can be just as flat and would poison the Color Range.
-    edge = max(8, int(w * 0.06))
-    top_cols = list(range(3, max(4, edge), step)) + list(range(max(4, w - edge), w - 3, step))
-    bot_edge = max(8, int(w * 0.04))
-    bot_cols = list(range(3, max(4, bot_edge), step)) + list(range(max(4, w - bot_edge), w - 3, step))
-    top = flattest(range(max(2, h // 100), max(3, int(h * 0.06)), max(2, h // 200)), top_cols)
-    bottom = flattest(range(int(h * 0.88), max(int(h * 0.88) + 1, h - 3), max(2, h // 200)), bot_cols)
-    return [top, bottom]
-
-
-async def _pc_copy_layer_from_png(session, png: str, name: str) -> str:
-    """Copy the single layer of a PNG (opened as a temporary document) into the active document.
-
-    Returns the new layer's id. The temporary document is closed again and the target document
-    stays active. Unlike `_pc_deliver_matte` nothing is renamed or hidden: the caller owns the copy.
-    """
-    matte_doc = os.path.basename(png)
-    target_name = (await _pc_doc(session)).get("name")
-    await asyncio.wait_for(session.call_tool("doc_open", {"path": png}), timeout=180)
-    target = matte = None
-    for i in range(64):
-        try:
-            res = await _pc_run(session, "document.activate", {"document": i}, timeout=60)
-        except Exception:  # noqa: BLE001 - past the last document
-            break
-        if "no document at index" in _text(res):
-            break
-        doc = await _pc_doc(session)
-        if doc.get("name") == target_name:
-            target = i
-        elif doc.get("name") == matte_doc:
-            matte = i
-    if target is None or matte is None:
-        raise RuntimeError(f"could not locate the documents by name (target={target_name!r}, "
-                           f"matte={matte_doc!r}) in PhotoCraft's document list")
-    await _pc_run(session, "document.activate", {"document": target}, timeout=60)
-    doc = await _pc_doc(session)
-    prev_ids = {l.get("id") for l in (doc.get("layers") or [])}
-    await _pc_run(session, "document.activate", {"document": matte}, timeout=60)
-    before = {}
-    deadline = time.time() + 120
-    while time.time() < deadline:
-        before = await _pc_doc(session)
-        if before.get("name") == matte_doc and before.get("activeLayer"):
-            break
-        await asyncio.sleep(0.5)
-    if not before.get("activeLayer"):
-        raise RuntimeError(f"the matte document {matte_doc} reported no active layer to copy")
-    await _pc_run(session, "layer.copyToDocument",
-                  {"document": target, "source": matte, "layers": [before.get("activeLayer")],
-                   "name": name, "activate": True}, timeout=300)
-    await _pc_run(session, "document.activate", {"document": target}, timeout=60)
-    doc = await _pc_doc(session)
-    added = [l.get("id") for l in (doc.get("layers") or []) if l.get("id") not in prev_ids]
-    new_id = added[0] if added else None
-    if new_id is None:
-        raise RuntimeError(f"PhotoCraft's copyToDocument added no layer from {matte_doc!r}")
-    await _pc_run(session, "layer.select", {"layer": new_id}, timeout=60)
-    try:
-        await _pc_run(session, "document.activate", {"document": matte}, timeout=60)
-        await _pc_run(session, "file.close", {}, timeout=60)
-    except Exception as e:  # noqa: BLE001 - a stray tab is cosmetic
-        log.warning("could not close the matte document: %s", e)
-    await _pc_run(session, "document.activate", {"document": target}, timeout=60)
-    return new_id
-
-
-async def _pc_macro_hair_subject_layer(session, base_id: int, render_path: str) -> int:
-    """Finish's subject mask from the PixelMatte hair edge, as a live layer mask on `Layer 0 copy`.
-
-    The matte cut-out (hairmatte.py: PixelMatte PRX-7B at full resolution, tightened skirt, fringe
-    colour from the solid hair) is copied into the document as a working layer; its transparency
-    becomes a layer mask (`layer.layerMask.fromTransparency`, so the gradient alpha survives, which
-    revealSelection would threshold), that mask is copied to the subject layer and the working layer
-    is deleted. Everything stays a normal editable raster layer mask in the PSD.
-    """
-    loop = asyncio.get_running_loop()
-    src = stage_source(render_path)
-    seg = await loop.run_in_executor(None, lambda: segment(src["id"], "subject"))
-    matte = await loop.run_in_executor(None, lambda: hair_edge_matte(src["id"], seg["mask_id"]))
-    layer = await _pc_new_layer(session, "layer.duplicate",
-                                {"layer": base_id, "name": MACRO_COPY_NAME})
-    await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": layer}, timeout=60)
-    helper = await _pc_copy_layer_from_png(session, matte["path"], "Finish hair matte (working)")
-    try:
-        await _pc_run_checked(session, "layer.layerMask.fromTransparency", {"layer": helper},
-                              timeout=180)
-        await _pc_run_checked(session, "layer.layerMask.moveTo",
-                              {"layer": helper, "to": layer, "copy": True, "replace": True},
-                              timeout=180)
-    finally:
-        try:
-            await _pc_run(session, "layer.delete", {"layer": helper}, timeout=60)
-        except Exception as e:  # noqa: BLE001 - a leftover working layer is cosmetic
-            log.warning("could not delete the Finish hair matte working layer: %s", e)
-        try:
-            await _pc_run(session, "layer.select", {"layer": layer}, timeout=60)
-        except Exception:  # noqa: BLE001
-            pass
-    log.info("Finish subject mask: PixelMatte hair edge (%s%%, %s soft px, %.1f s)",
-             seg.get("coverage"), matte.get("soft_px"), matte.get("matte_seconds") or 0.0)
-    return layer
-
-
-async def _pc_macro_subject_layer(session, base_id: int,
-                                  render_path: Optional[str] = None,
-                                  canvas_expanded: bool = False) -> int:
-    """Step 5 of the Macro: an untouched copy of the render masked to the subject.
-
-    The subject mask comes from the app's own SAM3.1 segmentation with the phrase "subject" —
-    the same open-vocabulary detector the Cutout tab uses (checkpoint
-    sam3.1_multiplex_fp16.safetensors on ComfyUI) — instead of a Color Range guess or
-    PhotoCraft's Select Subject, both of which mis-masked busy or faded backdrops. The mask is
-    vectorised (potrace) into lasso rings, installed as a live layer mask on a copy of the base
-    layer, and the selection is cleared again. If SAM3 is unreachable the older Color Range /
-    Refine Edge recipe still runs as fallback.
-    """
-    if (render_path and os.path.isfile(render_path) and not canvas_expanded
-            and postprocess_prefs().get("hair_edge", False) and hair_edge_available()):
-        try:
-            return await _pc_macro_hair_subject_layer(session, base_id, render_path)
-        except Exception as e:  # noqa: BLE001 - the vector lasso mask is still a good result
-            log.warning("Finish PixelMatte hair edge failed, using the SAM3 lasso mask: %s",
-                        _plain_error(e))
-            try:
-                await _pc_run(session, "select.deselect", {})
-            except Exception:  # noqa: BLE001
-                pass
-    if render_path and os.path.isfile(render_path):
-        try:
-            loop = asyncio.get_running_loop()
-            src = stage_source(render_path)
-            seg = await loop.run_in_executor(None, lambda: segment(src["id"], "subject"))
-            out = await loop.run_in_executor(None, lambda: outline(seg["mask_id"], 1.0))
-            rings = out.get("rings") or []
-            outer = [r for r in rings if not r["hole"]]
-            holes = [r for r in rings if r["hole"]]
-            if not outer:
-                raise RuntimeError("SAM3 returned an empty mask for \"subject\"")
-            doc = await _pc_doc(session)
-            W, H = int(doc.get("width") or 0), int(doc.get("height") or 0)
-            # The canvas may have been grown above the render (Finish does that: 1408 -> 1536).
-            # The picture keeps its size and sits on the bottom edge, so scale uniformly and shift
-            # down by the added band instead of stretching the outline over the whole canvas.
-            sx = (W / float(src["width"])) if W and src.get("width") else 1.0
-            sy = sx
-            dy = max(0.0, H - (src.get("height") or 0) * sy)
-
-            def pt(ring):
-                return [[round(x * sx, 2), round(y * sy + dy, 2)] for x, y in ring["points"]]
-
-            if doc.get("hasSelection"):
-                await _pc_run(session, "select.deselect", {})
-            await _pc_run_checked(session, "layer.select", {"layer": base_id}, timeout=60)
-            await _pc_run(session, "select.lasso", {"points": pt(outer[0]), "mode": "replace"})
-            for extra in outer[1:]:
-                await _pc_run(session, "select.lasso", {"points": pt(extra), "mode": "add"})
-            for hole in holes:
-                await _pc_run(session, "select.lasso", {"points": pt(hole), "mode": "subtract"})
-            layer = await _pc_new_layer(session, "layer.duplicate",
-                                        {"layer": base_id, "name": MACRO_COPY_NAME})
-            await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": layer}, timeout=60)
-            await _pc_run_checked(session, "layer.layerMask.revealSelection",
-                                  {"layer": layer}, timeout=120)
-            try:
-                await _pc_run(session, "select.deselect", {})
-            except Exception:  # noqa: BLE001 - cosmetic
-                pass
-            log.info("Macro subject mask: SAM3.1 \"subject\" (%s, %s%% of frame, %d ring(s))",
-                     seg.get("backend"), seg.get("coverage"), len(rings))
-            return layer
-        except Exception as e:  # noqa: BLE001 - fall back to the older recipe
-            log.warning("Macro SAM3 subject mask failed, falling back to Color Range: %s",
-                        _plain_error(e))
-            try:
-                await _pc_run(session, "select.deselect", {})
-            except Exception:  # noqa: BLE001
-                pass
-    return await _pc_macro_legacy_subject_layer(session, base_id, render_path)
-
-
-async def _pc_macro_legacy_subject_layer(session, base_id: int,
-                                         render_path: Optional[str] = None) -> int:
-    """Older Macro subject mask: Color Range from two backdrop points, else Select Subject.
-
-    The reference document's recipe: Select ▸ Color Range sampled from two background points
-    (one near the top, one near the bottom), invert the selection, then reveal it as the layer
-    mask. Kept as the fallback when SAM3 cannot run.
-    """
-    if render_path and os.path.isfile(render_path):
-        try:
-            pts = _macro_bg_points(render_path)
-            doc = await _pc_doc(session)
-            if doc.get("hasSelection"):
-                await _pc_run(session, "select.deselect", {})
-            await _pc_run_checked(session, "layer.select", {"layer": base_id}, timeout=60)
-            await _pc_run_checked(session, "select.colorRange",
-                                  {"points": pts, "fuzziness": 40, "sampleAllLayers": False},
-                                  timeout=180)
-            await _pc_run_checked(session, "select.inverse", {}, timeout=120)
-            layer = await _pc_new_layer(session, "layer.duplicate",
-                                        {"layer": base_id, "name": MACRO_COPY_NAME})
-            await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": layer}, timeout=60)
-            await _pc_run_checked(session, "layer.layerMask.revealSelection",
-                                  {"layer": layer}, timeout=120)
-            log.info("Macro subject mask: Color Range from background points %s / %s", pts[0], pts[1])
-            return layer
-        except Exception as e:  # noqa: BLE001 - fall back to the selection-based mask
-            log.warning("Macro Color Range mask failed, using Select Subject + Refine Edge: %s",
-                        _plain_error(e))
-            try:
-                await _pc_run(session, "select.deselect", {})
-            except Exception:  # noqa: BLE001
-                pass
-    return await _pc_macro_refine_subject_layer(session, base_id, render_path)
-
-
-async def _pc_macro_refine_subject_layer(session, base_id: int,
-                                         render_path: Optional[str] = None) -> int:
-    """Fallback mask for the Macro: Select Subject + Refine Edge with hair-brush strokes.
-
-    Select Subject gives the silhouette; PhotoCraft's Refine Edge (smart radius) softens the
-    outline; and its Refine Edge *brush* — strokes painted along the boundary where the image has
-    hair-like detail — is the part that actually pulls individual strands out of the render. The
-    strokes use the Cutout tab's hair-refine recipe: the mask alpha is read back, local luminance
-    detail is measured on the render, and the boundary points where detail says "strands" become
-    brush strokes. Refine Edge writes onto a fresh copy each time (hiding its source); the working
-    copies are deleted at the end and the final masked layer takes the Macro's name.
-    """
-    dup = await _pc_new_layer(session, "layer.duplicate",
-                              {"layer": base_id, "name": "Finish subject (working)"})
-    await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": dup}, timeout=60)
-    await _pc_run_checked(session, "layer.select", {"layer": dup}, timeout=60)
-    await _pc_run_checked(session, "select.subject", {}, timeout=240)
-    edge = {"radius": 2.0, "smartRadius": True, "smooth": 4, "feather": 0.3,
-            "contrast": 10, "shiftEdge": 0, "decontaminate": True, "amount": 60,
-            "output": "layerMask"}
-    before = {l.get("id") for l in ((await _pc_doc(session)).get("layers") or [])}
-    payload = await _pc_run_checked(session, "select.refineEdge", dict(edge), timeout=240)
-    first = payload.get("layer") if isinstance(payload, dict) else None
-    if first is None:
-        after = await _pc_doc(session)
-        added = [l.get("id") for l in (after.get("layers") or []) if l.get("id") not in before]
-        first = added[0] if added else None
-    if first is None:
-        raise RuntimeError("PhotoCraft's Refine Edge did not produce a masked layer")
-    final = first
-
-    if render_path and os.path.isfile(render_path):
-        try:
-            mask = await _pc_macro_mask_alpha(session, first)
-            detail = _detail_map_path(render_path)
-            if mask.shape == detail.shape:
-                strokes = _strokes_from_mask(mask, detail)
-                if strokes:
-                    await _pc_run_checked(session, "layer.select", {"layer": first}, timeout=60)
-                    await _pc_run_checked(session, "select.loadSelection",
-                                          {"channel": "mask", "layer": first}, timeout=60)
-                    before = {l.get("id") for l in ((await _pc_doc(session)).get("layers") or [])}
-                    payload = await _pc_run_checked(
-                        session, "select.refineEdge", dict(edge, refineStrokes=strokes),
-                        timeout=240)
-                    second = payload.get("layer") if isinstance(payload, dict) else None
-                    if second is None:
-                        after = await _pc_doc(session)
-                        added = [l.get("id") for l in (after.get("layers") or [])
-                                 if l.get("id") not in before]
-                        second = added[0] if added else None
-                    if second:
-                        final = second
-                    log.info("Macro hair refine: %d stroke(s) over %d point(s)",
-                             len(strokes), sum(len(st["points"]) for st in strokes))
-            else:
-                log.info("Macro hair refine skipped: mask %s vs render %s", mask.shape, detail.shape)
-        except Exception as e:  # noqa: BLE001 - a coarser mask beats no Macro
-            log.warning("Macro hair refine failed, keeping the Refine Edge mask: %s",
-                        _plain_error(e))
-
-    for dead in (dup, first):
-        if dead != final:
-            try:
-                await _pc_run_checked(session, "layer.delete", {"layer": dead}, timeout=60)
-            except Exception as e:  # noqa: BLE001 - a hidden leftover is cosmetic
-                log.warning("Macro: could not delete working layer %s: %s", dead, _plain_error(e))
-    await _pc_run_checked(session, "layer.arrange.bringToFront", {"layer": final}, timeout=60)
-    await _pc_run_checked(session, "layer.renameLayer",
-                          {"layer": final, "name": MACRO_COPY_NAME}, timeout=60)
-    return final
-
-
-def _top_edge_colour(path: str) -> Optional[str]:
-    """Average colour of the picture's top row, as `#rrggbb`, or None if unreadable.
-
-    The canvas is grown above the render; filling that band with the backdrop's own top-edge
-    colour lets the Macro's hue shift / levels treat it like the rows below it, so the extension
-    reads as more backdrop instead of a flat patch of the app's background swatch. Only the top
-    row is sampled: a few rows down the backdrop is already darker, and the Finish grade's steep
-    levels would turn that small difference into a visible step at the seam.
-    """
-    try:
-        with Image.open(path) as im:
-            im = im.convert("RGB")
-            w, h = im.size
-            band = im.crop((0, 0, w, 1))
-            r, g, b = (int(round(v)) for v in band.resize((1, 1), Image.BOX).getpixel((0, 0)))
-            return f"#{r:02x}{g:02x}{b:02x}"
-    except Exception as e:  # noqa: BLE001 - fall back to the app's background swatch
-        log.warning("could not sample the render's top edge: %s", e)
-        return None
-
-
-async def _macro_band_artefact(session, band: int, fill_hex: str) -> Optional[str]:
-    """Why the extended top band is not clean backdrop, or None when it is.
-
-    A merged copy of the document is exported (a duplicate, closed straight after) and the band's
-    rows are compared with the render's top-edge colour. Content-aware fill is a real outpaint
-    when the backdrop is plain, but it happily invents content where the subject touched the top
-    edge of the render (a hair tuft grew above the crown), so the result is checked before the
-    rest of the Finish stack is built on it.
-    """
-    tmp = os.path.join(PHOTOCRAFT_QUICK_DIR, f"band-check-{uuid.uuid4().hex[:6]}.png")
-    try:
-        await _pc_export_copy(session, tmp, "Band check")
-        rgb = np.array([int(fill_hex[i:i + 2], 16) for i in (1, 3, 5)], dtype=np.float32)
-        with Image.open(tmp) as im:
-            a = np.asarray(im.convert("RGB"), dtype=np.float32)[:band]
-        dev = np.abs(a - rgb).mean(axis=2)
-        mean_dev, p999 = float(dev.mean()), float(np.percentile(dev, 99.9))
-        if mean_dev > 6.0 or p999 > 45.0:
-            return (f"outpainted band is not backdrop: mean deviation {mean_dev:.1f}, "
-                    f"p99.9 {p999:.1f} from {fill_hex}")
-        return None
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-
-
-async def _pc_macro_paint_band(session, base_id, w: int, band: int, fill: Optional[str]) -> None:
-    """Fill the top `band` rows of the base layer with the backdrop colour and feather the seam."""
-    await _pc_run_checked(session, "layer.select", {"layer": base_id}, timeout=60)
-    await _pc_run_checked(session, "select.rect",
-                          {"x": 0, "y": 0, "width": w, "height": band, "mode": "replace"},
-                          timeout=60)
-    if fill:
-        await _pc_run_checked(session, "edit.fill",
-                              {"contents": "color", "color": fill, "mode": "normal"}, timeout=120)
-    else:
-        await _pc_run_checked(session, "edit.fill", {"contents": "background"}, timeout=120)
-    await _pc_run(session, "select.deselect", {})
-    # Feather the seam: the band is flat while the render's top rows vary a few levels across the
-    # width, and the steep Finish grade turns that into a faint straight line. A Gaussian blur over
-    # the band and the first rows of the render (all backdrop — the head is well below) melts the
-    # step away.
-    await _pc_run_checked(session, "select.rect",
-                          {"x": 0, "y": 0, "width": w, "height": band + 24, "mode": "replace"},
-                          timeout=60)
-    await _pc_run_checked(session, "filter.blur.gaussianBlur", {"radius": 10}, timeout=120)
-    await _pc_run(session, "select.deselect", {})
-
-
-async def _pc_macro_expand_canvas(session, render_path: Optional[str] = None) -> dict:
-    """Grow the open document upward to 2:3 (`MACRO_CANVAS_HEIGHT`) when it is shorter.
-
-    Anchored to the bottom edge so the picture keeps its place and the new canvas lands above the
-    head. Already-tall documents are left alone.
-
-    The new band is first tried as a **content-aware outpaint** (`image.crop` with a negative y,
-    on the base pixel layer): on a plain white/grey backdrop it continues the light falloff and
-    comes back completely seamless. That outpaint is only kept when the band, read back from a
-    merged copy, is close to the render's top-edge colour — where the subject touched the top of
-    the frame it invents content (it grew a hair tuft above the crown on a head-to-the-edge
-    render). The rejected crop is undone and the band is painted flat in the top-edge colour
-    with a Gaussian feather instead.
-
-    `image.canvasSize`'s `extensionColor` is NOT used for the fill: it leaves the band transparent
-    on a plain pixel layer (it only colours a Background layer), and the Macro's solid-colour fill
-    underneath then shows through as a flat block of graded hue.
-    """
-    doc = await _pc_doc(session)
-    w, h = int(doc.get("width") or 0), int(doc.get("height") or 0)
-    if not w or not h or h >= MACRO_CANVAS_HEIGHT:
-        return doc
-    fill = (_top_edge_colour(render_path) if render_path and os.path.isfile(render_path)
-            else None)
-    base = next((l for l in reversed(doc.get("layers") or []) if l.get("kind") == "Pixel"), None)
-
-    # 1. content-aware outpaint, verified before it is kept
-    if base and fill:
-        try:
-            await _pc_run_checked(session, "layer.select", {"layer": base["id"]}, timeout=60)
-            await _pc_run_checked(session, "image.crop",
-                                  {"x": 0, "y": -(MACRO_CANVAS_HEIGHT - h), "width": w,
-                                   "height": MACRO_CANVAS_HEIGHT, "contentAware": True},
-                                  timeout=300)
-            grown = await _pc_doc(session)
-            if int(grown.get("height") or 0) != MACRO_CANVAS_HEIGHT:
-                raise RuntimeError(f"crop left {grown.get('width')}x{grown.get('height')}")
-            why = await _macro_band_artefact(session, MACRO_CANVAS_HEIGHT - h, fill)
-            if why:
-                raise RuntimeError(why)
-            log.info("Finish canvas: %dx%d -> %dx%d (anchored bottom, content-aware outpaint)",
-                     w, h, w, MACRO_CANVAS_HEIGHT)
-            return grown
-        except Exception as e:  # noqa: BLE001 - flat-painted band is the fallback
-            log.warning("Finish content-aware outpaint rejected (%s) — painting the band instead",
-                        _plain_error(e))
-            cur = await _pc_doc(session)
-            if int(cur.get("height") or 0) != h:
-                try:
-                    await _pc_run(session, "edit.undo", {})
-                except Exception as undo_err:  # noqa: BLE001
-                    log.warning("could not undo the rejected outpaint: %s", _plain_error(undo_err))
-
-    # 2. flat band: canvasSize (transparent) then paint + blur on the base layer
-    after = await _pc_doc(session)
-    if int(after.get("height") or 0) < MACRO_CANVAS_HEIGHT:
-        await _pc_run_checked(session, "image.canvasSize",
-                              {"width": w, "height": MACRO_CANVAS_HEIGHT, "units": "px",
-                               "relative": False, "anchor": "bottom",
-                               "extensionColor": "transparent"}, timeout=180)
-        after = await _pc_doc(session)
-    nh = int(after.get("height") or 0)
-    if nh < MACRO_CANVAS_HEIGHT:
-        raise RuntimeError(f"PhotoCraft did not grow the canvas: still {after.get('width')}x{nh}")
-    base = next((l for l in reversed(after.get("layers") or []) if l.get("kind") == "Pixel"), None)
-    if base and nh > h:
-        try:
-            await _pc_macro_paint_band(session, base["id"], w, nh - h, fill)
-        except Exception as e:  # noqa: BLE001 - an unpainted band is a cosmetic seam, not a failure
-            log.warning("could not paint the Finish canvas extension: %s", _plain_error(e))
-    log.info("Finish canvas: %dx%d -> %dx%d (anchored bottom, flat band %s)", w, h,
-             int(after.get("width") or 0), nh, fill or "background")
-    return after
-
-
-async def _pc_apply_macro(session, render_path: Optional[str] = None) -> dict:
-    """Build the Macro's layer stack on the open document, above its bottom pixel layer."""
-    doc = await _pc_doc(session)
-    if not doc.get("name"):
-        raise RuntimeError("PhotoCraft has no document open — deliver a render first")
-    if _macro_applied(doc):
-        return {"doc": doc.get("name"), "already": True,
-                "layers": [l.get("name") for l in (doc.get("layers") or [])]}
-    before_h = int(doc.get("height") or 0)
-    doc = await _pc_macro_expand_canvas(session, render_path)
-    canvas_expanded = int(doc.get("height") or 0) > before_h
-    layers = doc.get("layers") or []
-    base = next((l for l in reversed(layers) if l.get("kind") == "Pixel"), None)
-    if not base:
-        raise RuntimeError(f"{doc.get('name')!r} has no pixel layer to work on")
-    width = int(doc.get("width") or 0)
-    height = int(doc.get("height") or 0)
-    if doc.get("hasSelection"):
-        await _pc_run(session, "select.deselect", {})
-    await _pc_run_checked(session, "layer.select", {"layer": base["id"]}, timeout=60)
-
-    # 1. solid colour fill, Color blend — the hue carrier under the hue shift
-    fill_id = await _pc_new_layer(session, "layer.newFillLayer.solidColor",
-                                  {"color": MACRO_RECIPE["fill"]})
-    await _pc_run_checked(session, "layer.layerStyle.blendingOptions",
-                          {"layer": fill_id, "blend": "color"}, timeout=60)
-    await _pc_run_checked(session, "layer.renameLayer",
-                          {"layer": fill_id, "name": MACRO_FILL_NAME}, timeout=60)
-
-    # 2. hue shift: blue backdrop -> terracotta
-    await _pc_new_layer(session, "layer.newAdjustmentLayer.hueSaturation",
-                        dict(MACRO_RECIPE["hue_saturation"]))
-
-    # 3. Levels glow, isolated by a LIVE vector-mask ellipse centred behind the head/shoulders.
-    #    A vector mask (not a painted gradient) keeps the spot's position, size and softness
-    #    editable in the PSD afterwards: drag the ellipse path, change the mask's Feather, or
-    #    the layer's opacity. The adjustment's own `density` is NOT used — PhotoCraft applies it
-    #    inverted (density 63 raised the mask floor to 94/255).
-    levels_id = await _pc_new_layer(session, "layer.newAdjustmentLayer.levels",
-                                    dict(MACRO_RECIPE["levels"]))
-    glow = MACRO_RECIPE["glow"]
-    cx, cy = width * glow["cx"], height * glow["cy"]
-    rad, feather = width * glow["radius"], width * glow["feather"]
-    if any(l.get("id") == levels_id and l.get("hasMask") for l in ((await _pc_doc(session)).get("layers") or [])):
-        try:
-            await _pc_run_checked(session, "layer.layerMask.delete", {"layer": levels_id}, timeout=60)
-        except Exception as e:  # noqa: BLE001 - a white raster mask under the vector mask is harmless
-            log.warning("Macro: could not drop the Levels raster mask: %s", _plain_error(e))
-    await _pc_run_checked(session, "layer.vectorMask.add",
-                          {"layer": levels_id, "path": _macro_ellipse_path(cx, cy, rad)}, timeout=60)
-    await _pc_run_checked(session, "layer.vectorMask.edit",
-                          {"layer": levels_id, "feather": feather}, timeout=60)
-    await _pc_run_checked(session, "layer.setProps",
-                          {"layer": levels_id, "opacity": glow["opacity"]}, timeout=60)
-
-    # 4. overall brightness lift
-    await _pc_new_layer(session, "layer.newAdjustmentLayer.brightnessContrast",
-                        dict(MACRO_RECIPE["brightness_contrast"]))
-
-    # 5. the original again, masked to the subject so the person keeps his own colours
-    await _pc_macro_subject_layer(session, base["id"], render_path, canvas_expanded=canvas_expanded)
-
-    # 6. finishing grade on top of everything, subject included
-    await _pc_new_layer(session, "layer.newAdjustmentLayer.vibrance",
-                        {"vibrance": 30, "saturation": 0})
-    await _pc_new_layer(session, "layer.newAdjustmentLayer.curves",
-                        dict(MACRO_RECIPE["curves"]))
-
-    after = await _pc_doc(session)
-    if after.get("hasSelection"):
-        try:
-            await _pc_run(session, "select.deselect", {})
-        except Exception:  # noqa: BLE001 - the selection is cosmetic here
-            pass
-    return {"doc": after.get("name"), "already": False,
-            "layers": [l.get("name") for l in (after.get("layers") or [])]}
-
-
 async def _pc_export_copy(session, staged: str, copy_name: str = "PhotoCraft export") -> None:
     """Export the active document to `staged` without changing the document itself.
 
@@ -3668,9 +3129,10 @@ async def _pc_export_copy(session, staged: str, copy_name: str = "PhotoCraft exp
         res = await _pc_run_checked(session, "image.duplicate",
                                     {"name": copy_name, "mergedOnly": False}, timeout=120)
         duped = True
-    except Exception as e:  # noqa: BLE001 - fall back to exporting the document itself
-        log.warning("could not duplicate the document for export (%s) — exporting it directly",
-                    _plain_error(e))
+    except Exception as e:  # noqa: BLE001
+        # Exporting the live document itself behaves like Save As (renames/re-points it to the
+        # scratch path the caller then deletes), so refuse rather than corrupt the user's tab.
+        raise RuntimeError(f"could not duplicate the document for export ({_plain_error(e)})") from e
     try:
         res = await asyncio.wait_for(session.call_tool("doc_export", {"path": staged}), timeout=240)
         txt = _text(res)
@@ -3682,119 +3144,6 @@ async def _pc_export_copy(session, staged: str, copy_name: str = "PhotoCraft exp
                 await asyncio.wait_for(session.call_tool("doc_close", {}), timeout=60)
             except Exception as e:  # noqa: BLE001 - a stray tab is cosmetic
                 log.warning("could not close the export copy: %s", _plain_error(e))
-
-
-def _macro_psd_dest(doc: dict, origin: Optional[str] = None) -> str:
-    """Where the Macro's PSD goes: beside the ComfyUI render, else beside the document's file."""
-    doc_path = doc.get("path") or ""
-    if not origin and doc_path:
-        origins = _origin_map()
-        origin = origins.get(os.path.abspath(doc_path)) or origins.get(os.path.basename(doc_path))
-    if origin and not os.path.isfile(origin):
-        origin = None
-    target = origin or doc_path
-    if not target or not os.path.isdir(os.path.dirname(target)):
-        folder = PHOTOCRAFT_AI_DIR
-        os.makedirs(folder, exist_ok=True)
-        target = os.path.join(folder, os.path.basename(doc_path) or (doc.get("name") or "macro.png"))
-    folder = os.path.dirname(target)
-    stem = os.path.splitext(os.path.basename(target))[0] or "macro"
-    dest, _version = _next_version(folder, stem, ".psd")
-    return dest
-
-
-def apply_macro(origin_path: Optional[str] = None) -> dict:
-    """Apply the Macro to the document PhotoCraft has open and write the layered PSD beside its render.
-
-    `origin_path` is the ComfyUI render the document was delivered from, when the caller knows it
-    (a fresh delivery); otherwise the document's own path is mapped back through the origin table,
-    the same way Quick Export finds where its picture belongs.
-    """
-    if not _port_up():
-        raise RuntimeError(
-            "PhotoCraft is not reachable — open its launcher card (PhotoCraft) so it runs drivable, "
-            "then try Finish again.")
-    os.makedirs(PHOTOCRAFT_QUICK_DIR, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    staged = os.path.join(PHOTOCRAFT_QUICK_DIR,
-                          f"macro-{stamp}-{uuid.uuid4().hex[:4]}.psd")
-
-    async def work(session):
-        doc = await _pc_doc(session)
-        if not doc.get("name"):
-            raise RuntimeError("PhotoCraft has no document open — deliver or open a picture first.")
-        render = origin_path
-        if not render:
-            doc_path = doc.get("path") or ""
-            origins = _origin_map()
-            render = (origins.get(os.path.abspath(doc_path)) or origins.get(doc_path)
-                      or origins.get(os.path.basename(doc_path)) or "")
-            if not render and doc_path and os.path.isfile(doc_path):
-                render = doc_path
-        info = await _pc_apply_macro(session, render)
-        await _pc_export_copy(session, staged, "Macro export")
-        return doc, info
-
-    def _go():
-        return asyncio.run(_pc_bridge(work))
-
-    _raise_window()
-    time.sleep(0.6)
-    try:
-        doc, info = _go()
-    except Exception as first:  # noqa: BLE001
-        _raise_window()
-        try:
-            doc, info = _go()
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"Could not apply Finish — {_plain_error(e)}") from e
-
-    if not os.path.isfile(staged) or os.path.getsize(staged) == 0:
-        raise RuntimeError(f"PhotoCraft reported a successful export but wrote nothing to {staged}.")
-    dest = _macro_psd_dest(doc, origin_path)
-    try:
-        shutil.copyfile(staged, dest)
-    finally:
-        try:
-            os.remove(staged)
-        except OSError:
-            pass
-    if not os.path.isfile(dest) or os.path.getsize(dest) == 0:
-        raise RuntimeError(f"The export wrote nothing to {dest}.")
-    return {"kind": "macro", "doc": doc.get("name"), "psd": dest, "bytes": os.path.getsize(dest),
-            "already": bool(info.get("already")), "layers": info.get("layers") or [],
-            "message": (f"Finish was already in {doc.get('name')} — PSD written to {dest}."
-                        if info.get("already") else
-                        f"Finish applied in {doc.get('name')} — PSD saved to {dest}.")}
-
-
-def photocraft_macro(action: str = "apply", enabled: Optional[bool] = None) -> dict:
-    """The Macro's Post-processing checkbox and button.
-
-    action: "apply"/"add"/"enable" — run the Macro on the open document now and write the PSD;
-            "toggle" — the checkbox: ticked remembers the choice for new pictures *and* runs the
-                       Macro on the open document; unticked only remembers the choice off
-                       (layers already in a document are not touched);
-            "pref"   — remember the choice only;
-            "state"  — what the document carries now, plus the standing choice.
-    """
-    action = (action or "apply").lower()
-    if action == "state":
-        return photocraft_adjustment_state()
-    if action == "pref":
-        return {"kind": "macro", "action": action,
-                "prefs": set_postprocess_pref("macro", bool(enabled))}
-    if action in ("toggle", "disable") and not enabled:
-        prefs = set_postprocess_pref("macro", False)
-        return {"kind": "macro", "action": action, "prefs": prefs,
-                "message": "Macro is off for new pictures — layers already in a document stay."}
-    if action in ("apply", "add", "enable", "toggle"):
-        prefs = set_postprocess_pref("macro", True) if action == "toggle" else postprocess_prefs()
-        out = apply_macro()
-        out["action"] = action
-        out["prefs"] = prefs
-        return out
-    raise RuntimeError(f"Unknown Macro action {action!r} — use apply, toggle, pref or state.")
 
 
 def photocraft_adjustment(action: str = "add", kind: str = "",
@@ -3817,15 +3166,6 @@ def photocraft_adjustment(action: str = "add", kind: str = "",
     if action == "prefs":
         return {"prefs": postprocess_prefs()}
     kind = (kind or "").lower()
-    if kind == "macro":
-        return photocraft_macro(action, enabled)
-    if kind == "hair_edge":
-        # a preference, no layer: the Finish macro's subject mask uses the PixelMatte hair edge
-        if action in ("state", "prefs"):
-            return {"prefs": postprocess_prefs(), "kind": kind}
-        return {"prefs": set_postprocess_pref("hair_edge", bool(enabled)), "kind": kind,
-                "message": ("Finish hair edge: on — subject masks use PixelMatte."
-                            if enabled else "Finish hair edge: off — subject masks use the lasso.")}
     if kind not in ADJUSTMENT_DEFAULTS:
         raise RuntimeError(f"Unknown adjustment {kind!r} — Post-processing offers "
                            + " and ".join(ADJUSTMENT_LABELS.values()) + ".")

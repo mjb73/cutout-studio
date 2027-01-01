@@ -104,14 +104,51 @@ const state = {
 
 /* ------------------------------------------------------------------ helpers */
 
+/* localStorage can throw (storage disabled / opaque origin): never let a preference read abort boot. */
+const safeStore = {
+  get(k) { try { return safeStore.get(k); } catch (e) { return null; } },
+  set(k, v) { safeStore.set(k, v) },
+  remove(k) { try { localStorage.removeItem(k); } catch (e) { /* private mode */ } },
+};
+
+function isBusy() { return state.busy || state.upbusy; }
+
 // The log is the record of the session, not a ticker: nothing is dropped. It is a scrolling pane.
 const MAX_LOG_LINES = Infinity;
 
 /* The bar always carries the newest message, so a folded log never hides a failure; the log itself
    keeps the history behind the Log button. */
+/* Sanitize log markup: only the handful of inline tags this file writes survive, with a tiny
+   class allowlist; everything else becomes text. Server/document/filename strings interpolated into
+   status() calls can therefore never inject HTML/script. */
+const SAFE_TAGS = new Set(['SPAN', 'B', 'STRONG', 'I', 'EM', 'BR']);
+const SAFE_CLASSES = new Set(['meta', 'warn', 'ok', 'bad']);
+function sanitizeHtml(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = String(html == null ? '' : html);
+  const out = document.createElement('span');
+  const walk = (node, dest) => {
+    node.childNodes.forEach((n) => {
+      if (n.nodeType === Node.TEXT_NODE) {
+        dest.appendChild(document.createTextNode(n.nodeValue));
+      } else if (n.nodeType === Node.ELEMENT_NODE) {
+        if (!SAFE_TAGS.has(n.tagName)) { walk(n, dest); return; }
+        const clean = document.createElement(n.tagName.toLowerCase());
+        const cls = (n.getAttribute('class') || '').split(/\s+/).filter((c) => SAFE_CLASSES.has(c));
+        if (cls.length) clean.className = cls.join(' ');
+        walk(n, clean);
+        dest.appendChild(clean);
+      }
+    });
+  };
+  walk(tpl.content, out);
+  return out.innerHTML;
+}
+
 function status(html, cls) {
   const line = document.createElement('div');
   line.className = 'line ' + (cls || '');
+  html = sanitizeHtml(html);
   line.innerHTML = html;
   el.status.prepend(line);
   while (el.status.children.length > MAX_LOG_LINES) el.status.lastChild.remove();
@@ -134,7 +171,7 @@ function setLogOpen(open, remember) {
                            : 'The generation log is hidden — click to show it';
   }
   if (remember) {
-    try { localStorage.setItem(LOG_KEY, open ? '1' : '0'); } catch (e) { /* private mode */ }
+    safeStore.set(LOG_KEY, open ? '1' : '0')
   }
 }
 
@@ -153,13 +190,15 @@ function loadImage(url) {
 
 function setBusy(on, label) {
   state.busy = on;
-  el.srcname.textContent = state.pin
-    ? ''                                            // the PhotoCraft line names the document
-    : (state.src ? `${state.src.width}×${state.src.height}` : 'no picture pulled yet — press Execute Cutout');
-  el.find.disabled = on;
-  el.pcfile.disabled = on || !state.mask;
-  if (el.qe) el.qe.disabled = on;
-  if (el.upscalebtn) el.upscalebtn.disabled = on || state.upbusy;
+  const busy = isBusy();
+  el.srcname.textContent = state.src ? `${state.pin ? state.pin.doc + ' · ' : ''}${state.src.width}×${state.src.height}`
+    : 'no picture pulled yet — press Execute Cutout';
+  el.find.disabled = busy;
+  el.pcfile.disabled = busy || !state.mask;
+  if (el.qe) el.qe.disabled = busy;
+  if (el.clearbtn) el.clearbtn.disabled = busy;
+  if (el.pcfbtn) el.pcfbtn.disabled = busy;
+  if (el.upscalebtn) el.upscalebtn.disabled = busy;
   el.find.textContent = on ? (label || 'Working…') : 'Execute Cutout';
 }
 
@@ -222,6 +261,8 @@ function draw() {
   c.height = h;
   c.style.width = w + 'px';
   c.style.height = h + 'px';
+  c.classList.toggle('actual', state.zoom === '1');
+  el.stage.classList.toggle('actual', state.zoom === '1');
 
   const ctx = c.getContext('2d');
   ctx.clearRect(0, 0, w, h);
@@ -310,7 +351,7 @@ function updatePinUi() {
 el.pcfbtn?.addEventListener('click', () => pullFromPc());
 
 async function pullFromPc() {
-  if (state.busy) return;
+  if (isBusy()) return;
   setBusy(true, 'Reading PhotoCraft…');
   try {
     const res = await post('/api/photocraft/pull', {});
@@ -321,7 +362,8 @@ async function pullFromPc() {
     status(`Pulled <span class="meta">${d.name}</span> (${d.width}×${d.height}) out of PhotoCraft`
       + ` — ${res.how}. The result goes back into that document.`, 'ok');
   } catch (e) {
-    status(e.message, 'bad');
+    // "no image open" is a state, not a failure: say it evenly instead of as a red error.
+    status(e.message, /has no image open|not reachable/i.test(e.message) ? '' : 'bad');
   } finally {
     setBusy(false);
     refreshPc();
@@ -329,12 +371,12 @@ async function pullFromPc() {
 }
 
 async function find() {
-  if (state.busy) return;
+  if (isBusy()) return;
   const phrase = el.phrase.value.trim();
   if (!phrase) { status('Type what to select first — "hair", "the dress", "mountain".', 'bad'); el.phrase.focus(); return; }
   // The picture is PhotoCraft's: with nothing pulled — or with a different document open there
   // now — Find pulls it first instead of asking for a file.
-  if (!state.src || (state.pin && state.liveDoc && state.liveDoc !== state.pin.doc)) {
+  if (!state.src || (state.pin && (state.liveDoc === null || state.liveDoc !== state.pin.doc))) {
     await pullFromPc();
     if (!state.src) return;   // pullFromPc already explained why
   }
@@ -378,7 +420,7 @@ function bgPayload() {
 }
 
 async function makeCutout() {
-  if (!state.mask || state.busy) return;
+  if (!state.mask || isBusy()) return;
   setBusy(true, 'Cutting…');
   try {
     const res = await post('/api/cutout', {
@@ -402,7 +444,7 @@ async function makeCutout() {
 }
 
 async function sendToPc(mode, busyText) {
-  if (!state.mask || state.busy) return;
+  if (!state.mask || isBusy()) return;
   const apply = mode === 'selection' ? el.applyas.value : 'selection';
   const busyLabel = busyText || (mode === 'cutout' ? 'Exporting…'
     : apply === 'matte' ? (el.hairdge.checked ? 'Cutting out — PixelMatte hair edge, about a minute…'
@@ -474,11 +516,12 @@ function setPreview(on, remember) {
   if (compact && log.parentElement !== app) app.appendChild(log);
   else if (!compact && log.parentElement !== side) side.appendChild(log);
   el.previewbtn.classList.toggle('on', on);
-  if (remember) localStorage.setItem('cutout-preview', on ? '1' : '0');
+  if (remember) safeStore.set('cutout-preview', on ? '1' : '0');
   if (on) draw();
 }
 
 async function clearAll() {
+  if (isBusy()) { status('A job is still running — wait for it to finish before clearing.', 'warn'); return; }
   try { await post('/api/reset', {}); } catch (e) { /* the UI is reset regardless */ }
   state.src = null; state.img = null;
   state.mask = null; state.maskImg = null;
@@ -498,7 +541,10 @@ async function clearAll() {
   ctx.clearRect(0, 0, el.canvas.width, el.canvas.height);
   el.canvas.width = 10; el.canvas.height = 10;
   updatePinUi();
-  el.status.innerHTML = '<div class="line">Ready.</div>';
+  document.querySelectorAll('#viewseg button').forEach((b) => b.classList.toggle('active', b.dataset.view === 'original'));
+  document.querySelectorAll('#zoomseg button').forEach((b) => b.classList.toggle('active', b.dataset.zoom === 'fit'));
+  el.status.innerHTML = '';
+  status('Ready.', '');
   setBusy(false);
   refreshPc();
 }
@@ -507,7 +553,7 @@ async function clearAll() {
    from — a picture the engine made goes back into ComfyUI's output folder, next to its render —
    with the next free version number on the end (name_v1.png, name_v2.png, …). */
 async function quickExport() {
-  if (state.busy) return;
+  if (isBusy()) return;
   el.qe.disabled = true;
   el.qe.textContent = 'Exporting…';
   try {
@@ -545,8 +591,9 @@ async function refreshPcInner() {
     });
   };
   try {
-    const s = await (await fetch('/api/photocraft/doc')).json();
+    const s = await (await fetch('/api/photocraft/doc', { signal: AbortSignal.timeout(15000) })).json();
     if (!s.control_up) {
+      state.liveDoc = null;
       setPcLine(s.running
         ? 'PhotoCraft: open, but without its control server — quit it (Ctrl+Q) to let this app drive it'
         : 'PhotoCraft: closed — a press starts it', s.running ? 'var(--pink)' : '');
@@ -554,6 +601,7 @@ async function refreshPcInner() {
     }
     const d = s.doc;
     if (!d || !d.name) {
+      state.liveDoc = null;
       setPcLine('PhotoCraft: empty document — open a picture there');
       return;
     }
@@ -576,6 +624,7 @@ async function refreshPcInner() {
     }
     return s;
   } catch (e) {
+    state.liveDoc = null;
     setPcLine('PhotoCraft: status unavailable');
   }
   return null;
@@ -589,18 +638,31 @@ async function autoPull() {
   let st;
   try { st = await (await fetch('/api/state')).json(); } catch (e) { return; }
   if (!st || !st.photocraft || !st.photocraft.control_up) { refreshPc(); return; }
+  // Pull only when PhotoCraft actually has a picture open: an empty document is a normal state,
+  // not a failure — asking the bridge for it used to land a red "no image open" error in the log.
+  let live = null;
+  try { live = await (await fetch('/api/photocraft/doc', { signal: AbortSignal.timeout(15000) })).json(); }
+  catch (e) { live = null; }
+  if (!live || !live.doc || !live.doc.name) { refreshPc(); return; }
   status('PhotoCraft is drivable — pulling the picture it has open.');
   await pullFromPc();
 }
 
 /* ------------------------------------------------------------------ wiring */
 
+/* A setting that changes the composite makes any cached cut-out preview stale. */
+function invalidateCutout() {
+  if (!state.cutout && !state.cutoutImg) return;
+  state.cutout = null; state.cutoutImg = null;
+  if (state.view === 'cutout' && !document.body.classList.contains('compact')) setView('cutout');
+}
+
 function setView(v) {
   state.view = v;
   document.querySelectorAll('#viewseg button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   // The cut-out picture is only needed by the preview, so it is made when that view is asked for
   // rather than by a button of its own.
-  if (v === 'cutout' && state.mask && !state.cutout && !state.busy) {
+  if (v === 'cutout' && state.mask && !state.cutout && !isBusy()) {
     makeCutout();
     return;
   }
@@ -611,15 +673,21 @@ function initTheme() {
   // One look, no picker: the app is a pane of PhotoCraft, so it wears the editor's graphite theme.
   // (The four neon themes and the localStorage key they used are gone with the picker.)
   document.documentElement.setAttribute('data-theme', 'photocraft');
-  try { localStorage.removeItem('cutout-theme'); } catch (e) { /* private mode */ }
+  safeStore.remove('cutout-theme');
 }
 
 function initPanels() {
   document.querySelectorAll('.panel-head').forEach((h) => {
-    h.addEventListener('click', () => {
+    if (!h.hasAttribute('role')) h.setAttribute('role', 'button');
+    if (!h.hasAttribute('tabindex')) h.setAttribute('tabindex', '0');
+    const toggle = () => {
       const panel = h.parentElement;
       panel.classList.toggle('closed');
-      if (!panel.classList.contains('closed') && panel.dataset.panel === 'send') refreshPc();
+      h.setAttribute('aria-expanded', panel.classList.contains('closed') ? 'false' : 'true');
+    };
+    h.addEventListener('click', toggle);
+    h.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
     });
   });
 }
@@ -668,7 +736,7 @@ if (el.qe) el.qe.addEventListener('click', quickExport);
 if (el.btnlog) {
   el.btnlog.addEventListener('click', () => setLogOpen(el.status.hidden, true));
   let savedLog = null;
-  try { savedLog = localStorage.getItem(LOG_KEY); } catch (e) { /* private mode */ }
+  try { savedLog = safeStore.get(LOG_KEY); } catch (e) { /* private mode */ }
   // absent key = never touched = folded; present = the user's own decision
   // Shown by default: the sequence of what happened is part of the app, not a hidden drawer.
   setLogOpen(savedLog === null ? true : savedLog === '1', false);
@@ -724,9 +792,13 @@ function updateRefineRows() {
   el.refinerow.style.opacity = isMask ? '' : '0.55';
   el.hairfield.style.opacity = isMask ? '' : '0.55';
 }
-el.applyas.addEventListener('change', updateRefineRows);
+el.applyas.addEventListener('change', () => { updateRefineRows(); invalidateCutout(); });
 el.bgtype.addEventListener('change', () => {
   el.bgtwo.style.display = el.bgtype.value === 'transparent' ? 'none' : 'flex';
+  invalidateCutout();
+});
+[el.feather, el.hairdge, el.tightness, el.bgc1, el.bgc2].forEach((n) => {
+  if (n) n.addEventListener('input', invalidateCutout);
 });
 
 document.querySelectorAll('#viewseg button').forEach((b) => {
@@ -751,12 +823,21 @@ window.addEventListener('resize', () => draw());
 // The engine's port is the server's business (config.json ai_engine.port / PHOTOCRAFT_AI_ENGINE_PORT);
 // /api/ai/status reports it, so this page never hardcodes one.
 let ENGINE_PORT = 7957;
+let ENGINE_TOKEN = "";   // shared secret from /api/ai/status, needed when the panel is opened remotely
+
+/* The embedded engine is the only window that may talk to these handlers. */
+function engineOrigin() { return `http://${location.hostname}:${ENGINE_PORT}`; }
+function fromEngine(ev) {
+  const w = el.genframe && el.genframe.contentWindow;
+  return !!(w && ev.source === w && ev.origin === engineOrigin());
+}
 
 function engineUrl() {
   // same host the panel was served from, so this works over the tailnet too.
   // The v= stamp makes every panel load fetch the engine's HTML/JS afresh: an engine page that was
   // already open kept running pre-fix JavaScript and silently dropped checkbox ticks.
-  return `http://${location.hostname}:${ENGINE_PORT}/?theme=photocraft&embed=1&v=${Date.now()}`;
+  const tok = ENGINE_TOKEN ? `&token=${encodeURIComponent(ENGINE_TOKEN)}` : "";
+  return `http://${location.hostname}:${ENGINE_PORT}/?theme=photocraft&embed=1&v=${Date.now()}${tok}`;
 }
 
 async function engineStatus() {
@@ -764,9 +845,16 @@ async function engineStatus() {
     const r = await fetch('/api/ai/status');
     const st = await r.json();
     if (st.port) ENGINE_PORT = st.port;
+    if (st.token) {
+      const changed = st.token !== ENGINE_TOKEN;
+      ENGINE_TOKEN = st.token;
+      // iframe already loaded without the token (remote panel): reload it with the token
+      if (changed && el.genframe && el.genframe.src && !el.genframe.src.includes("token=")) el.genframe.src = engineUrl();
+    }
+    if (st.mode && ['document', 'layer'].includes(st.mode)) el.aimode.value = st.mode;
     el.genline.textContent = st.up
       ? 'engine: running on ' + st.port + ' — finished images open in PhotoCraft'
-      : 'engine: not running — press Generate to start it';
+      : 'engine: not running — opening the Generate tab starts it';
     return st;
   } catch (e) {
     el.genline.textContent = 'engine: this panel cannot reach its own server';
@@ -778,7 +866,11 @@ async function startEngine() {
   el.genline.textContent = 'engine: starting…';
   try {
     const r = await fetch('/api/ai/start', { method: 'POST' });
-    const st = await r.json();
+    const st = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      el.genline.textContent = 'engine: did not start — ' + (st.detail || ('HTTP ' + r.status));
+      return false;
+    }
     el.genline.textContent = st.up
       ? 'engine: ' + (st.started ? 'started' : 'already running') + ' — finished images open in PhotoCraft'
       : 'engine: did not start';
@@ -802,14 +894,14 @@ function switchTab(name, remember = true) {
   el.tabcutout.hidden = tab !== 'cutout';
   el.tabgenerate.hidden = tab !== 'generate';
   if (el.tabupscale) el.tabupscale.hidden = tab !== 'upscale';
-  el.tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  el.tabs.forEach((b) => { b.classList.toggle('active', b.dataset.tab === tab); b.setAttribute('aria-selected', b.dataset.tab === tab ? 'true' : 'false'); });
   const subs = {
     generate: 'generate · send to PhotoCraft',
     cutout: 'make · cut out',
     upscale: 'upscale · new PhotoCraft tab',
   };
   el.brandsub.textContent = subs[tab];
-  if (remember) { try { localStorage.setItem('cutout-tab', tab); } catch (e) { /* private mode */ } }
+  if (remember) { safeStore.set('cutout-tab', tab) }
   if (tab === 'generate') loadEngineFrame();
   else if (tab === 'upscale') { refreshPc(); draw(); }
   else draw();
@@ -823,12 +915,19 @@ function switchTab(name, remember = true) {
  * open until the render lands, so the button carries the busy state. */
 function setUpBusy(on, label) {
   state.upbusy = on;
-  if (!el.upscalebtn) return;
-  el.upscalebtn.disabled = on || state.busy;
-  el.upscalebtn.textContent = on ? (label || 'Upscaling…') : 'Upscale';
+  const busy = isBusy();
+  if (el.upscalebtn) {
+    el.upscalebtn.disabled = busy;
+    el.upscalebtn.textContent = on ? (label || 'Upscaling…') : 'Upscale';
+  }
   [...el.upscaleseg, ...el.upscalemodel, ...(el.upscalefix || []), ...(el.upscaleorig || [])]
-    .forEach((b) => { b.disabled = on || state.busy; });
-  [el.upcreativity, el.upcolormatch, el.upoverlap, el.upseed].forEach((i) => { if (i) i.disabled = on || state.busy; });
+    .forEach((b) => { b.disabled = busy; });
+  [el.upcreativity, el.upcolormatch, el.upoverlap, el.upseed].forEach((i) => { if (i) i.disabled = busy; });
+  // The cut-out actions touch the same PhotoCraft document — none of them runs during an upscale.
+  el.find.disabled = busy;
+  if (el.qe) el.qe.disabled = busy;
+  if (el.clearbtn) el.clearbtn.disabled = busy;
+  if (el.pcfbtn) el.pcfbtn.disabled = busy;
 }
 
 async function upscaleNow() {
@@ -863,7 +962,7 @@ async function upscaleNow() {
 // A finished render announces itself; open it in PhotoCraft the way the user chose.
 window.addEventListener('message', async (ev) => {
   const d = ev.data;
-  if (!d || d.type !== 'photocraft-ai-render' || !d.filename) return;
+  if (!d || d.type !== 'photocraft-ai-render' || !d.filename || !fromEngine(ev)) return;
   // A render made from the picture open in PhotoCraft goes back into that same document as a new
   // layer above it, so the original stays intact underneath instead of a second document opening.
   const mode = d.from_photocraft ? 'layer' : el.aimode.value;
@@ -883,11 +982,7 @@ window.addEventListener('message', async (ev) => {
       status(`<span class="meta">AI</span> added as a new layer “${res.layer_name}”${over} in <b>${res.doc}</b> — the original layer is untouched.`, 'ok');
     } else {
       const size = Array.isArray(res.size) && res.size[0] ? ` (${res.size[0]}×${res.size[1]})` : '';
-      const macro = res.macro
-        ? (res.macro.psd ? ` Finish PSD: <b>${(res.macro.psd.split('/').pop())}</b>`
-                          : (res.macro.error ? ` Finish failed: ${res.macro.error}` : ''))
-        : '';
-      status(`<span class="meta">AI</span> opened in PhotoCraft as <b>${res.doc}</b>${size}.${macro}`, res.macro && res.macro.error ? 'warn' : 'ok');
+      status(`<span class="meta">AI</span> opened in PhotoCraft as <b>${res.doc}</b>${size}.`, 'ok');
     }
     state.liveDoc = res.doc;
     updatePinUi();
@@ -897,7 +992,7 @@ window.addEventListener('message', async (ev) => {
     try {
       el.genframe.contentWindow.postMessage({
         type: 'photocraft-ai-delivered', doc: res.doc, adjustments: res.adjustments || [],
-      }, '*');
+      }, engineOrigin());
     } catch (e) { /* the frame is gone */ }
   } catch (e) {
     status(`<span class="meta">AI</span> could not deliver that image: ${e.message}`, 'bad');
@@ -908,9 +1003,9 @@ window.addEventListener('message', async (ev) => {
 // it is a different origin, so the panel reads the document here and posts the PNG back.
 window.addEventListener('message', async (ev) => {
   const d = ev.data;
-  if (!d || d.type !== 'photocraft-ai-want-source' || !ev.source) return;
+  if (!d || d.type !== 'photocraft-ai-want-source' || !fromEngine(ev)) return;
   const reply = (payload, transfer) => {
-    try { ev.source.postMessage({ type: 'photocraft-ai-source', id: d.id, ...payload }, '*', transfer || []); }
+    try { ev.source.postMessage({ type: 'photocraft-ai-source', id: d.id, ...payload }, ev.origin, transfer || []); }
     catch (e) { /* the engine window went away */ }
   };
   try {
@@ -967,8 +1062,11 @@ window.addEventListener('message', async (ev) => {
     reply({ buffer: buf, mime: 'image/png', name: `photocraft-${src.id}.png`,
             width: src.width, height: src.height, doc: docName, refs, ignoredRefs },
           [buf, ...refs.map(rf => rf.buffer)]);
-    // The result will be layered on top of that picture, so show that in the delivery choice.
+    // The result will be layered on top of that picture, so show that in the delivery choice
+    // and persist it server-side so a reload agrees with the select.
     el.aimode.value = 'layer';
+    try { await fetch('/api/ai/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'layer' }) }); } catch (e) { /* non-fatal */ }
     status(`<span class="meta">AI</span> handed <b>${docName}</b> (${src.width}×${src.height})${refNote} to the engine as image 1${ignoredRefs.length ? ` — ${ignoredRefs.join(', ')} left out (this model takes one image)` : ''}; the render comes back as a new layer above it.`, 'ok');
     state.liveDoc = docName;
     updatePinUi();
@@ -983,9 +1081,9 @@ window.addEventListener('message', async (ev) => {
 // pull above: the engine asks, this side owns the bridge to PhotoCraft.
 window.addEventListener('message', async (ev) => {
   const d = ev.data;
-  if (!d || d.type !== 'photocraft-ai-postprocess' || !ev.source) return;
+  if (!d || d.type !== 'photocraft-ai-postprocess' || !fromEngine(ev)) return;
   const reply = (payload) => {
-    try { ev.source.postMessage({ type: 'photocraft-ai-postprocess', id: d.id, ...payload }, '*'); }
+    try { ev.source.postMessage({ type: 'photocraft-ai-postprocess', id: d.id, ...payload }, ev.origin); }
     catch (e) { /* the engine window went away */ }
   };
   const kind = (d.kind || '').toLowerCase();
@@ -1011,23 +1109,23 @@ el.tabs.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab
 el.upscaleseg.forEach((b) => b.addEventListener('click', () => {
   state.scale = b.dataset.scale === 'x4' ? 'x4' : 'x2';
   el.upscaleseg.forEach((x) => x.classList.toggle('active', x === b));
-  try { localStorage.setItem('cutout-upscale-scale', state.scale); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-scale', state.scale)
 }));
 el.upscalemodel.forEach((b) => b.addEventListener('click', () => {
   state.engine = b.dataset.engine === 'seedvr2' ? 'seedvr2' : 'kandinsky';
   el.upscalemodel.forEach((x) => x.classList.toggle('active', x === b));
   syncUpscaleEngine();
-  try { localStorage.setItem('cutout-upscale-engine', state.engine); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-engine', state.engine)
 }));
 el.upscalefix.forEach((b) => b.addEventListener('click', () => {
   state.artifactFix = b.dataset.fix !== 'off';
   el.upscalefix.forEach((x) => x.classList.toggle('active', x === b));
-  try { localStorage.setItem('cutout-upscale-fix', state.artifactFix ? 'on' : 'off'); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-fix', state.artifactFix ? 'on' : 'off')
 }));
 el.upscaleorig.forEach((b) => b.addEventListener('click', () => {
   state.origcopy = ['also', 'only'].includes(b.dataset.orig) ? b.dataset.orig : 'off';
   el.upscaleorig.forEach((x) => x.classList.toggle('active', x === b));
-  try { localStorage.setItem('cutout-upscale-orig', state.origcopy); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-orig', state.origcopy)
 }));
 function syncUpscaleEngine() {
   const seedvr = state.engine === 'seedvr2';
@@ -1037,39 +1135,78 @@ function syncUpscaleEngine() {
 el.upcreativity.addEventListener('input', () => {
   state.creativity = parseInt(el.upcreativity.value, 10) || 0;
   el.ucrv.textContent = String(state.creativity);
-  try { localStorage.setItem('cutout-upscale-creativity', state.creativity); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-creativity', state.creativity)
 });
 el.upcolormatch.addEventListener('input', () => {
   state.colormatch = parseFloat(el.upcolormatch.value);
   el.ucmv.textContent = state.colormatch.toFixed(2);
-  try { localStorage.setItem('cutout-upscale-colormatch', state.colormatch); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-colormatch', state.colormatch)
 });
 el.upoverlap.addEventListener('input', () => {
   state.overlap = parseFloat(el.upoverlap.value);
   el.uovv.textContent = state.overlap.toFixed(2);
-  try { localStorage.setItem('cutout-upscale-overlap', state.overlap); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-overlap', state.overlap)
 });
 el.upseed.addEventListener('change', () => {
   const n = parseInt(String(el.upseed.value || '').trim(), 10);
   state.seed = Number.isFinite(n) ? n : -1;
   el.upseed.value = state.seed === -1 ? '' : String(state.seed);
-  try { localStorage.setItem('cutout-upscale-seed', state.seed); } catch (e) { /* private mode */ }
+  safeStore.set('cutout-upscale-seed', state.seed)
 });
 if (el.upscalebtn) el.upscalebtn.addEventListener('click', upscaleNow);
 el.aimode.addEventListener('change', async () => {
   try {
-    await fetch('/api/ai/mode', {
+    const r = await fetch('/api/ai/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode: el.aimode.value }),
     });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
     status('Generated images now go to PhotoCraft as a ' +
            (el.aimode.value === 'layer' ? 'new layer' : 'new document') + '.', 'ok');
   } catch (e) {
     status('Could not save that choice: ' + e.message, 'bad');
+    engineStatus();
   }
 });
 
+
+/* ---- dropping an image file on the panel -------------------------------------------
+ *
+ * A picture dragged from the file manager is uploaded straight into this app: the server stores it
+ * as the source (POST /api/upload -> data/sources) and the stage adopts it, the same source state
+ * a PhotoCraft pull produces. Drops over the embedded engine are the engine's own job — it uploads
+ * the file as Image 1 there.
+ */
+function droppedImageFile(dt) {
+  const files = Array.from((dt && dt.files) || []);
+  if (!files.length) return null;
+  return files.find(f => /^image\//.test(f.type))
+    || files.find(f => /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(f.name)) || null;
+}
+
+async function openDroppedImage(file) {
+  if (isBusy()) return;
+  setBusy(true, 'Uploading…');
+  try {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    const r = await fetch('/api/upload', { method: 'POST', body: fd });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
+    // A locally uploaded picture has no PhotoCraft document behind it: drop any old pin so the
+    // result is not written back into some other picture's document.
+    state.pin = null;
+    await adoptSource(data);
+    status(`Uploaded <span class="meta">${file.name}</span> — ` +
+           `${data.width}×${data.height}. Type what to select, then Execute Cutout.`, 'ok');
+  } catch (e) {
+    status('Could not upload that image: ' + e.message, 'bad');
+  } finally {
+    setBusy(false);
+  }
+}
 
 /* ---- dropping a pose from the Pose Library (:7888) -------------------------------
  *
@@ -1086,7 +1223,11 @@ function poseDropUrls(dt) {
 
 async function dropPose(ev) {
   const urls = poseDropUrls(ev.dataTransfer);
-  if (!urls.length) return;
+  if (!urls.length) {
+    const raw = ev.dataTransfer?.getData('text/uri-list') || ev.dataTransfer?.getData('text/plain') || '';
+    if (raw.trim()) status('Drop a pose card or image link from a local app (http://127.0.0.1:…).', 'warn');
+    return;
+  }
   ev.preventDefault();
   ev.stopPropagation();
   const [poseUrl, sourceUrl] = urls;
@@ -1111,17 +1252,32 @@ async function dropPose(ev) {
 }
 
 document.addEventListener("dragover", ev => {
-  if (!(ev.dataTransfer?.types || []).includes("text/uri-list")) return;
+  const types = [...(ev.dataTransfer?.types || [])];
+  if (types.includes("Files")) {
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+    document.body.classList.add("image-drop");
+    return;
+  }
+  if (!types.includes("text/uri-list")) return;
   ev.preventDefault();
   ev.dataTransfer.dropEffect = "copy";
   document.body.classList.add("pose-drop");
 });
 document.addEventListener("dragleave", ev => {
-  if (ev.relatedTarget) return;
+  if (ev.relatedTarget && ev.target !== document && ev.target !== document.body) return;
   document.body.classList.remove("pose-drop");
+  document.body.classList.remove("image-drop");
+});
+document.addEventListener("dragend", () => {
+  document.body.classList.remove("pose-drop");
+  document.body.classList.remove("image-drop");
 });
 document.addEventListener("drop", ev => {
   document.body.classList.remove("pose-drop");
+  document.body.classList.remove("image-drop");
+  const file = droppedImageFile(ev.dataTransfer);
+  if (file) { ev.preventDefault(); openDroppedImage(file); return; }
   dropPose(ev);
 });
 
@@ -1129,52 +1285,52 @@ initTheme();
 initWindowChrome();
 initPanels();
 updateRefineRows();
-setPreview(localStorage.getItem('cutout-preview') === '1', false);
+setPreview(safeStore.get('cutout-preview') === '1', false);
 // Generate is the first tab now, so that is where a fresh profile lands; a remembered choice wins.
-if (localStorage.getItem('cutout-upscale-scale') === 'x4') {
+if (safeStore.get('cutout-upscale-scale') === 'x4') {
   state.scale = 'x4';
   el.upscaleseg.forEach((b) => b.classList.toggle('active', b.dataset.scale === 'x4'));
 }
-if (localStorage.getItem('cutout-upscale-engine') === 'seedvr2') {
+if (safeStore.get('cutout-upscale-engine') === 'seedvr2') {
   state.engine = 'seedvr2';
   el.upscalemodel.forEach((b) => b.classList.toggle('active', b.dataset.engine === 'seedvr2'));
 }
-if (localStorage.getItem('cutout-upscale-fix') === 'off') {
+if (safeStore.get('cutout-upscale-fix') === 'off') {
   state.artifactFix = false;
   el.upscalefix.forEach((b) => b.classList.toggle('active', b.dataset.fix === 'off'));
 }
 { // Original-size copy, Kandinsky dials and the SeedVR2 seed: remembered like the rest
-  const o = localStorage.getItem('cutout-upscale-orig');
+  const o = safeStore.get('cutout-upscale-orig');
   if (o === 'also' || o === 'only') {
     state.origcopy = o;
     el.upscaleorig.forEach((b) => b.classList.toggle('active', b.dataset.orig === o));
   }
-  const cr = parseInt(localStorage.getItem('cutout-upscale-creativity') ?? '', 10);
+  const cr = parseInt(safeStore.get('cutout-upscale-creativity') ?? '', 10);
   if (Number.isFinite(cr)) {
     state.creativity = Math.max(0, Math.min(8, cr));
     el.upcreativity.value = String(state.creativity);
     el.ucrv.textContent = String(state.creativity);
   }
-  const cm = parseFloat(localStorage.getItem('cutout-upscale-colormatch') ?? '');
+  const cm = parseFloat(safeStore.get('cutout-upscale-colormatch') ?? '');
   if (Number.isFinite(cm)) {
     state.colormatch = Math.max(0, Math.min(1, cm));
     el.upcolormatch.value = String(state.colormatch);
     el.ucmv.textContent = state.colormatch.toFixed(2);
   }
-  const ov = parseFloat(localStorage.getItem('cutout-upscale-overlap') ?? '');
+  const ov = parseFloat(safeStore.get('cutout-upscale-overlap') ?? '');
   if (Number.isFinite(ov)) {
     state.overlap = Math.max(0, Math.min(0.5, ov));
     el.upoverlap.value = String(state.overlap);
     el.uovv.textContent = state.overlap.toFixed(2);
   }
-  const sd = parseInt(localStorage.getItem('cutout-upscale-seed') ?? '', 10);
+  const sd = parseInt(safeStore.get('cutout-upscale-seed') ?? '', 10);
   if (Number.isFinite(sd)) {
     state.seed = sd;
     el.upseed.value = sd === -1 ? '' : String(sd);
   }
   syncUpscaleEngine();
 }
-const savedTab = localStorage.getItem('cutout-tab');
+const savedTab = safeStore.get('cutout-tab');
 switchTab(['generate', 'cutout', 'upscale'].includes(savedTab) ? savedTab : 'generate', false);
 engineStatus();
 initState();

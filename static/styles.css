@@ -201,7 +201,11 @@ body.compact .btn { padding-bottom: 5px; padding-top: 5px; }
   /* the topbar wraps to two rows instead of pushing the window wider than the screen */
   #topbar { padding: 5px 10px; gap: 6px; flex-wrap: nowrap; }
   .brand-sub { display: none; }
-  #previewbtn { display: none; }
+  /* Preview stays available: in preview mode the stage stacks above a full-width sidebar
+     instead of a fixed 372px column that would leave no stage at all. */
+  #app { flex-direction: column; }
+  #stage { min-height: 180px; }
+  body:not(.compact) #side { width: 100%; border-left: 0; border-top: 1px solid var(--border); max-height: 55vh; }
   .topbar-actions { flex: 0 1 auto; min-width: 0; flex-wrap: nowrap; gap: 6px; }
   body.compact #side { padding: 8px 12px; gap: 8px; }
   .panel-head { padding: 8px 10px; }
@@ -346,9 +350,6 @@ input:disabled { opacity: 0.5; cursor: not-allowed; }
 .info-dl dt { color: var(--text); font-weight: 600; margin-top: 3px; }
 .info-dl dd { margin: 0 0 4px; }
 .info-dl b { color: var(--text); font-weight: 500; }
-.info-dl dt { color: var(--text); font-weight: 600; margin-top: 3px; }
-.info-dl dd { margin: 0 0 4px; }
-.info-dl b { color: var(--text); font-weight: 500; }
 
 /* ---- log dock: newest line always visible, the detailed log folded behind the Log button ---- */
 #logdock { display: flex; flex-direction: column; flex: 0 0 auto; }
@@ -431,6 +432,18 @@ input:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* a pose dragged in from the Pose Library (:7888) — the whole dock is the drop target */
 body.pose-drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
+
+/* an image file dragged over the panel — drop anywhere and it uploads as the source picture */
+body.image-drop::after {
+  content: "Drop the image to upload it";
+  position: fixed; inset: 8px; z-index: 500;
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  padding: 12px;
+  border: 2px dashed var(--accent); border-radius: var(--radius);
+  background: rgba(0, 0, 0, 0.45); color: var(--text);
+  font-family: var(--font-mono, monospace); font-size: 13px; letter-spacing: 0.02em;
+  pointer-events: none;
+}
 
 /* window chrome: the editor's menu/title strip — flat, one seam, no wordmark theatre */
 [data-theme="photocraft"] #topbar { background: var(--bg-card); border-bottom: 1px solid var(--border); }
@@ -598,3 +611,6 @@ body[data-tab="generate"] #side { width: 100%; border-left: 0; }
 [data-theme="photocraft"] #empty .big { color: var(--muted); opacity: 0.6; }
 [data-theme="photocraft"] #empty kbd { background: var(--bg-input); border: 1px solid var(--border); border-radius: 3px; }
 [data-theme="photocraft"] #stage-meta span { background: rgba(0, 0, 0, 0.45); border-radius: 2px; }
+/* 1:1 zoom: the canvas keeps its natural size and the stage scrolls instead of clipping. */
+#stage.actual { overflow: auto; align-items: flex-start; justify-content: flex-start; }
+#canvas.actual { max-width: none; max-height: none; }

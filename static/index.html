@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/styles.css?v=22">
+<link rel="stylesheet" href="/static/styles.css?v=24">
 </head>
 <body class="compact" data-tab="generate">
 <div id="app">
@@ -29,7 +29,7 @@
     </div>
   </header>
 
-  <nav id="tabs">
+  <nav role="tablist" id="tabs">
     <!-- Generate first: it is the tab that is used, Cutout is the occasional one. -->
     <button class="tab active" data-tab="generate">Generate</button>
     <button class="tab" data-tab="cutout">Cutout</button>
@@ -71,7 +71,7 @@
             <button type="button" class="btn ghost" id="pcfbtn"
                     title="Pull the active document (selected layer) from PhotoCraft — replaces the source">From PhotoCraft</button>
             <div class="label pin pc" id="pcline">PhotoCraft: checking…</div>
-            <input type="text" id="phrase" placeholder="hair, face, the dress…" autocomplete="off">
+            <input type="text" id="phrase" placeholder="hair, face, the dress…" autocomplete="off" aria-label="What to select (phrase)">
             <div class="chips" id="chips"></div>
             <div class="field">
               <span class="label">PhotoCraft gets</span>
@@ -92,7 +92,7 @@
               </div>
               <div class="field" id="tightfield">
                 <div class="field-row"><span class="label">Tightness</span><span class="value" id="tgv">1.8</span></div>
-                <input type="range" id="tightness" min="1" max="4" step="0.1" value="1.8">
+                <input type="range" id="tightness" min="1" max="4" step="0.1" value="1.8" aria-label="Hair edge tightness">
               </div>
             </div>
 
@@ -103,11 +103,11 @@
               <div class="adv-body">
                 <div class="field">
                   <div class="field-row"><span class="label">Threshold</span><span class="value" id="thv">0.50</span></div>
-                  <input type="range" id="threshold" min="0.10" max="0.90" step="0.01" value="0.50">
+                  <input type="range" id="threshold" min="0.10" max="0.90" step="0.01" value="0.50" aria-label="Match threshold">
                 </div>
                 <div class="field">
                   <div class="field-row"><span class="label">Refine</span><span class="value" id="rfv">2</span></div>
-                  <input type="range" id="refine" min="0" max="4" step="1" value="2">
+                  <input type="range" id="refine" min="0" max="4" step="1" value="2" aria-label="Refine iterations">
                 </div>
                 <div class="field-row">
                   <input type="checkbox" id="invert">
@@ -119,11 +119,11 @@
                 </div>
                 <div class="field" id="hairfield">
                   <div class="field-row"><span class="label" id="hrlabel">Hair radius</span><span class="value" id="hrv">6 px</span></div>
-                  <input type="range" id="hairradius" min="1" max="20" step="1" value="6">
+                  <input type="range" id="hairradius" min="1" max="20" step="1" value="6" aria-label="Refine Edge hair radius (px)">
                 </div>
                 <div class="field">
                   <div class="field-row"><span class="label">Feather</span><span class="value" id="ftv">1.0 px</span></div>
-                  <input type="range" id="feather" min="0" max="8" step="0.5" value="1">
+                  <input type="range" id="feather" min="0" max="8" step="0.5" value="1" aria-label="Feather radius (px)">
                 </div>
                 <div class="field">
                   <span class="label">Background</span>
@@ -236,11 +236,11 @@
            visible even with the pane folded, and the Log button still folds it. -->
       <div id="logdock">
         <div id="logbar">
-          <span id="loglast" class="line">Ready.</span>
+          <span id="loglast" class="line" aria-live="polite">Ready.</span>
           <button type="button" id="btnLog" class="logbtn" aria-pressed="true"
                   aria-controls="status" title="The generation log is showing — click to hide it">Log</button>
         </div>
-        <div id="status">
+        <div id="status" aria-live="polite" aria-atomic="false">
           <div class="line">Ready.</div>
         </div>
       </div>
@@ -301,6 +301,6 @@
               </dl>
               </div>
 </div>
-<script src="/static/app.js?v=49"></script>
+<script src="/static/app.js?v=52"></script>
 </body>
 </html>

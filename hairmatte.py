@@ -164,8 +164,11 @@ def run(src_path: str, mask: np.ndarray, out_png: str,
         env.pop("PYTHONPATH", None)
         env.pop("LD_LIBRARY_PATH", None)
         env["PYTHONUNBUFFERED"] = "1"
-        proc = subprocess.run([COMFY_PY, "-u", WORKER, job_path], capture_output=True, text=True,
-                              timeout=timeout, env=env)
+        try:
+            proc = subprocess.run([COMFY_PY, "-u", WORKER, job_path], capture_output=True, text=True,
+                                  timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"PixelMatte timed out after {int(timeout)} s") from e
         lines = [l.strip() for l in (proc.stdout or "").splitlines() if l.strip()]
         info = None
         for line in reversed(lines):
