@@ -1102,6 +1102,12 @@ let lastPanelDiag = 0;
 window.addEventListener('message', (ev) => {
   const d = ev.data;
   if (!d || d.type !== 'photocraft-ai-dragdiag' || !fromEngine(ev)) return;
+  // The drag is over the embedded engine's frame now, which draws its own drop overlay: the
+  // panel's overlay must come off or it stays over the whole window after a drop in the frame
+  // (the frame takes the drop, so this document's drop handler never runs).
+  if (d.ev === 'dragenter' || d.ev === 'dragover' || d.ev === 'drop') {
+    document.body.classList.remove('image-drop', 'pose-drop');
+  }
   postDiag('engine', d.ev || '', d.types || [], d.target || '', d.detail || '');
 });
 
@@ -1486,6 +1492,11 @@ document.addEventListener("dragover", ev => {
     ev.preventDefault();
     ev.dataTransfer.dropEffect = "copy";
     document.body.classList.add("image-drop");
+    // tell the engine to drop its own overlay if the drag just left its frame
+    try {
+      const w = el.genframe && el.genframe.contentWindow;
+      if (w && el.genframe.src) w.postMessage({ type: 'photocraft-ai-panel-drag' }, engineOrigin());
+    } catch (e) { /* frame gone */ }
     return;
   }
   if (!types.includes("text/uri-list")) return;
@@ -1494,7 +1505,10 @@ document.addEventListener("dragover", ev => {
   document.body.classList.add("pose-drop");
 });
 document.addEventListener("dragleave", ev => {
-  if (ev.relatedTarget && ev.target !== document && ev.target !== document.body) return;
+  // Moving onto the embedded engine's frame is leaving this document (it takes its own drags);
+  // Chromium reports the frame as relatedTarget, so treat it as outside.
+  const rt = ev.relatedTarget;
+  if (rt && rt !== el.genframe && document.documentElement.contains(rt)) return;
   document.body.classList.remove("pose-drop");
   document.body.classList.remove("image-drop");
 });
